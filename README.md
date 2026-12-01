@@ -20,15 +20,30 @@
 
 ---
 
-## 🚀 快速开始
+## 🐣 小白零基础三步上手（无 `curl` 自动安装）
 
-### 1. 交互式菜单（推荐首次使用）
+1. **切换 `root` 权限**：SSH 连上 VPS 后先输入 `sudo -i` 回车，看到命令行开头变成 `root@...`（如果本来就是 `root@` 开头可跳过）。
+2. **复制下面整行粘贴回车**（如果精简系统没有 `curl`，会自动安装 `curl` 后启动脚本菜单）：
+   ```bash
+   (command -v curl >/dev/null 2>&1 || (apt-get update -qq && apt-get install -y curl) || dnf install -y curl || yum install -y curl) && bash <(curl -fsSL "https://raw.githubusercontent.com/jaycen-0502/vps-init-suite/main/init.sh?t=$(date +%s)")
+   ```
+   > **提示**：如果本地精简系统连 `apt/dnf` 缓存都异常但自带了 `wget`，也可以直接用：`bash <(wget -qO- "https://raw.githubusercontent.com/jaycen-0502/vps-init-suite/main/init.sh?t=$(date +%s)")`（脚本运行后仍会自动安装 `curl`）。
+3. **按提示完成调优与自检**：
+   * 菜单出来后输入 **`1`** 回车（一键全套深度调优）。
+   * 接下来会依次询问 **带宽、延迟、并发档位、`fq` 封顶**——不知道怎么填**可以直接一路按回车**（默认美西 `500M / 160ms / 极速档 / smart`），或只填写自己机器的带宽和地区延迟（日本/香港填 `40`，美西填 `160`）。
+   * 等待约 20–40 秒，末尾会输出 **7 项状态报告**：全部绿色 **`[PASS]`** 即生效；**如果第 2 项黄字提示需要 `reboot`**（常见于全新开机的系统未切换为 `fq` 队列），输入 `reboot` 回车重启一次 VPS 即可彻底生效。
+
+---
+
+## 🚀 快速开始（老手 / 批量直跑）
+
+### 1. 交互式菜单（自动检测并补装 `curl`）
 
 ```bash
-bash <(curl -fsSL "https://raw.githubusercontent.com/jaycen-0502/vps-init-suite/main/init.sh?t=$(date +%s)")
+(command -v curl >/dev/null 2>&1 || (apt-get update -qq && apt-get install -y curl) || dnf install -y curl || yum install -y curl) && bash <(curl -fsSL "https://raw.githubusercontent.com/jaycen-0502/vps-init-suite/main/init.sh?t=$(date +%s)")
 ```
 
-### 2. 命令行一键直跑（无人值守）
+### 2. 命令行一键直跑（无人值守，若无 `curl` 可在前面拼装上面的自动安装段）
 
 ```bash
 # 语法格式: init.sh [带宽Mbps] [延迟ms] [并发档位1|2] [fq封顶策略(可选,默认smart)]
@@ -45,8 +60,8 @@ bash <(curl -fsSL "https://raw.githubusercontent.com/jaycen-0502/vps-init-suite/
 # 示例 4: 1C1G · 1G 美国机器（自动命中 12MB + initcwnd 20 + 关闭单流封顶）
 bash <(curl -fsSL "https://raw.githubusercontent.com/jaycen-0502/vps-init-suite/main/init.sh?t=$(date +%s)") 1000 160 1
 
-# 示例 5: 一键默认无人值守（等同 500 160 1 smart）
-bash <(curl -fsSL "https://raw.githubusercontent.com/jaycen-0502/vps-init-suite/main/init.sh?t=$(date +%s)") --auto
+# 示例 5: 一键默认无人值守（无 curl 自动安装，等同 500 160 1 smart）
+(command -v curl >/dev/null 2>&1 || (apt-get update -qq && apt-get install -y curl) || dnf install -y curl || yum install -y curl) && bash <(curl -fsSL "https://raw.githubusercontent.com/jaycen-0502/vps-init-suite/main/init.sh?t=$(date +%s)") --auto
 ```
 
 > **提示**：向后兼容 3 参数调用；不传第 4 参数时默认启用 `smart` 策略。如果自检第 2 项提示主网卡当前非 `fq` 队列（常见于全新开机的系统），请执行一次 `reboot` 让 `fq` 队列和 BBR pacing 彻底生效。

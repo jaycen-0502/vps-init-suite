@@ -37,6 +37,19 @@ check_root() {
     fi
 }
 
+ensure_curl() {
+    command -v curl >/dev/null 2>&1 && return 0
+    log_info "未检测到 curl，正在自动安装..."
+    if command -v apt-get >/dev/null 2>&1; then
+        DEBIAN_FRONTEND=noninteractive apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq curl >/dev/null 2>&1
+    elif command -v dnf >/dev/null 2>&1; then
+        dnf install -y -q curl >/dev/null 2>&1
+    elif command -v yum >/dev/null 2>&1; then
+        yum install -y -q curl >/dev/null 2>&1
+    fi
+    command -v curl >/dev/null 2>&1 || log_warn "自动安装 curl 失败，请手动执行 apt-get install -y curl 或 dnf install -y curl。"
+}
+
 prompt_read() {
     local prompt_text="$1"
     local var_name="$2"
@@ -597,6 +610,8 @@ optimize_proxy_stability_and_speed() {
         DEBIAN_FRONTEND=noninteractive apt-get install -y -qq curl iptables iproute2 chrony cron kmod procps e2fsprogs >/dev/null 2>&1
     elif command -v dnf >/dev/null 2>&1; then
         dnf install -y -q curl iptables iproute chrony cronie kmod procps-ng e2fsprogs >/dev/null 2>&1
+    elif command -v yum >/dev/null 2>&1; then
+        yum install -y -q curl iptables iproute chrony cronie kmod procps-ng e2fsprogs >/dev/null 2>&1
     fi
 
     configure_adaptive_network "$@"
@@ -782,6 +797,7 @@ EOF
 # 核心模块 2: 调优状态严格自检报告（实测值 vs 预期值逐项核对）
 # ==============================================================================
 verify_optimization() {
+    ensure_curl
     load_state
     echo ""
     echo -e "${BOLD}${CYAN}==================== VPS 调优状态自检报告 (v${SCRIPT_VERSION}) ====================${NC}"
@@ -965,6 +981,7 @@ verify_optimization() {
 # 核心模块 3: 一键安装 / 更新 3x-ui 面板
 # ==============================================================================
 install_3xui() {
+    ensure_curl
     log_info "正在拉取官方 3x-ui 安装脚本..."
     bash <(curl -Ls https://raw.githubusercontent.com/mhsanaei/3x-ui/master/install.sh)
     systemctl daemon-reload
