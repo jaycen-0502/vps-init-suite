@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
 # ==============================================================================
-# 项目名称: vps-init-suite (init.sh) - 纯净无防火墙稳定满速版 (v1.19.5)
+# 项目名称: vps-init-suite (init.sh) - 纯净无防火墙稳定满速版 (v1.19.6)
 # 适用系统: Debian 12/13, Ubuntu 22.04/24.04, RHEL/AlmaLinux/Rocky 8/9
 # 项目地址: https://github.com/jaycen-0502/vps-init-suite
 # ==============================================================================
 
 set -u
 
-readonly SCRIPT_VERSION="1.19.5"
+readonly SCRIPT_VERSION="1.19.6"
 readonly SYSCTL_TARGET="/etc/sysctl.d/99-zzz-vps-init.conf"
 readonly STATE_FILE="/etc/default/vps-init-opt"
 readonly RUNTIME_SCRIPT="/usr/local/sbin/vps-init-runtime.sh"
@@ -269,21 +269,30 @@ if [[ -r /etc/default/vps-init-opt ]]; then
     source /etc/default/vps-init-opt
 fi
 
-# 1. IPv4 TCP MSS 1380 幂等钳制（仅优化包长，不拦截任何端口）
+# 1. IPv4 TCP MSS 1380 幂等钳制（排除环回口 ! -o lo，仅优化外发包长，不拦截任何端口）
 IPT4=$(command -v iptables 2>/dev/null || echo "/sbin/iptables")
 if [[ -x "$IPT4" ]]; then
-    "$IPT4" -w 5 -t mangle -C POSTROUTING -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --set-mss 1380 2>/dev/null || \
-    "$IPT4" -w 5 -t mangle -A POSTROUTING -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --set-mss 1380 2>/dev/null || true
+    while "$IPT4" -w 5 -t mangle -C POSTROUTING -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --set-mss 1380 2>/dev/null; do
+        "$IPT4" -w 5 -t mangle -D POSTROUTING -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --set-mss 1380 2>/dev/null || break
+    done
+    "$IPT4" -w 5 -t mangle -C POSTROUTING ! -o lo -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --set-mss 1380 2>/dev/null || \
+    "$IPT4" -w 5 -t mangle -A POSTROUTING ! -o lo -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --set-mss 1380 2>/dev/null || true
 fi
 
 # 2. 双栈启用时补齐 IPv6 TCP MSS 1340 幂等钳制（IPv6 包头比 IPv4 多 20 字节）
 IPT6=$(command -v ip6tables 2>/dev/null || echo "/sbin/ip6tables")
 if [[ "${IPV6_ENABLED:-0}" == "1" && -x "$IPT6" ]]; then
-    "$IPT6" -w 5 -t mangle -C POSTROUTING -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --set-mss 1340 2>/dev/null || \
-    "$IPT6" -w 5 -t mangle -A POSTROUTING -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --set-mss 1340 2>/dev/null || true
+    while "$IPT6" -w 5 -t mangle -C POSTROUTING -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --set-mss 1340 2>/dev/null; do
+        "$IPT6" -w 5 -t mangle -D POSTROUTING -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --set-mss 1340 2>/dev/null || break
+    done
+    "$IPT6" -w 5 -t mangle -C POSTROUTING ! -o lo -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --set-mss 1340 2>/dev/null || \
+    "$IPT6" -w 5 -t mangle -A POSTROUTING ! -o lo -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --set-mss 1340 2>/dev/null || true
 elif [[ -x "$IPT6" ]]; then
     while "$IPT6" -w 5 -t mangle -C POSTROUTING -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --set-mss 1340 2>/dev/null; do
         "$IPT6" -w 5 -t mangle -D POSTROUTING -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --set-mss 1340 2>/dev/null || break
+    done
+    while "$IPT6" -w 5 -t mangle -C POSTROUTING ! -o lo -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --set-mss 1340 2>/dev/null; do
+        "$IPT6" -w 5 -t mangle -D POSTROUTING ! -o lo -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --set-mss 1340 2>/dev/null || break
     done
 fi
 
@@ -307,7 +316,6 @@ if [[ -x "$TC_BIN" && -n "$DEF_DEV" ]]; then
     QDISC_OUT=$("$TC_BIN" qdisc show dev "$DEF_DEV" 2>/dev/null || true)
     if [[ "${FQ_MAXRATE_MBIT:-0}" =~ ^[0-9]+$ ]] && (( FQ_MAXRATE_MBIT > 0 )); then
         if grep -qE '^qdisc mq ' <<<"$QDISC_OUT"; then
-            # 若 root mq 为内核默认 0: 句柄，先赋予显式句柄 1: 否则无法修改子队列
             if grep -qE '^qdisc mq 0:' <<<"$QDISC_OUT"; then
                 "$TC_BIN" qdisc replace dev "$DEF_DEV" root handle 1: mq 2>/dev/null || true
             fi
@@ -318,7 +326,6 @@ if [[ -x "$TC_BIN" && -n "$DEF_DEV" ]]; then
             "$TC_BIN" qdisc replace dev "$DEF_DEV" root fq maxrate "${FQ_MAXRATE_MBIT}mbit" 2>/dev/null || true
         fi
     elif grep -qi 'maxrate' <<<"$QDISC_OUT"; then
-        # 切换为关闭限速时，清除此前挂载的 maxrate 封顶并保留 fq / mq 结构
         if grep -qE '^qdisc mq ' <<<"$QDISC_OUT"; then
             while read -r cid; do
                 [[ -n "$cid" ]] && "$TC_BIN" qdisc replace dev "$DEF_DEV" parent "$cid" fq 2>/dev/null || true
@@ -386,7 +393,6 @@ configure_adaptive_network() {
     MEM_TOTAL_MB=$(awk '/^MemTotal:/ {print int($2/1024)}' /proc/meminfo 2>/dev/null || echo 1024)
     CPU_CORES=$(nproc 2>/dev/null || echo 1)
 
-    # 1. 仅在缺少前 3 个核心参数且存在可用终端时进行无超时手动引导（完全兼容 3 参静默调用）
     if [[ -z "$IN_BW" || -z "$IN_RTT" || -z "$IN_TIER" ]]; then
         if ( : < /dev/tty ) 2>/dev/null || [[ -t 0 ]]; then
             echo ""
@@ -449,7 +455,6 @@ configure_adaptive_network() {
         fi
     fi
 
-    # 默认值与合法性兜底
     BW_MBPS="${IN_BW:-500}"
     RTT_MS="${IN_RTT:-160}"
     CONN_TIER="${IN_TIER:-1}"
@@ -458,7 +463,7 @@ configure_adaptive_network() {
     [[ "$RTT_MS" =~ ^[0-9]+$ ]] && (( 10#$RTT_MS > 0 )) && RTT_MS=$((10#$RTT_MS)) || RTT_MS=160
     [[ "$CONN_TIER" == "2" ]] || CONN_TIER=1
 
-    # 2. 按 2.5 倍 BDP 计算目标窗口（抵消 Linux tcp_adv_win_scale=1 ~50% 元数据开销），对齐至精细阶梯
+    # 2. 按 2.5 倍 BDP 计算目标窗口
     local TARGET_BYTES=$(( BW_MBPS * RTT_MS * 125 * 5 / 2 ))
     if (( TARGET_BYTES <= 2097152 )); then
         TCP_MAX_BUF=2097152       # 2MB
@@ -467,11 +472,11 @@ configure_adaptive_network() {
     elif (( TARGET_BYTES <= 8388608 )); then
         TCP_MAX_BUF=8388608       # 8MB
     elif (( TARGET_BYTES <= 12582912 )); then
-        TCP_MAX_BUF=12582912      # 12MB (200~250M @ 160ms 精准命中)
+        TCP_MAX_BUF=12582912      # 12MB
     elif (( TARGET_BYTES <= 16777216 )); then
         TCP_MAX_BUF=16777216      # 16MB
     elif (( TARGET_BYTES <= 25165824 )); then
-        TCP_MAX_BUF=25165824      # 24MB (500M @ 160ms 精准命中)
+        TCP_MAX_BUF=25165824      # 24MB
     else
         TCP_MAX_BUF=33554432      # 32MB
     fi
@@ -500,7 +505,6 @@ configure_adaptive_network() {
         JOURNAL_DISK_MAX="30M"
         JOURNAL_MEM_MAX="15M"
         if (( CONN_TIER == 2 )); then
-            # 1G 高并发防爆：严控单连接上限与内核总内存
             TCP_DEF_BUF=16384
             if (( RTT_MS >= 100 && TCP_MAX_BUF > 4194304 )); then
                 TCP_MAX_BUF=4194304
@@ -508,15 +512,14 @@ configure_adaptive_network() {
                 TCP_MAX_BUF=2097152
             fi
             XUI_GOMEMLIMIT="350MiB"
-            TCP_MEM_PAGES="16384 32768 65536"   # 硬顶 256MB
+            TCP_MEM_PAGES="16384 32768 65536"
             TCP_NOTSENT_LOWAT=16384
             PROFILE_DESC="1G-高并发稳态档"
         else
-            # 1G 低中并发极速：安全封顶 12MB（兼顾 1G 日本/美国高吞吐与防 OOM）
             TCP_DEF_BUF=32768
             (( TCP_MAX_BUF > 12582912 )) && TCP_MAX_BUF=12582912
             XUI_GOMEMLIMIT="320MiB"
-            TCP_MEM_PAGES="20480 40960 71680"   # 硬顶 280MB
+            TCP_MEM_PAGES="20480 40960 71680"
             TCP_NOTSENT_LOWAT=32768
             PROFILE_DESC="1G-均衡极速档"
         fi
@@ -543,7 +546,11 @@ configure_adaptive_network() {
             PROFILE_DESC="大内存-高并发稳态档"
         else
             TCP_DEF_BUF=65536
-            TCP_NOTSENT_LOWAT=65536
+            if (( BW_MBPS >= 1000 && RTT_MS <= 50 )); then
+                TCP_NOTSENT_LOWAT=131072
+            else
+                TCP_NOTSENT_LOWAT=65536
+            fi
             PROFILE_DESC="大内存-跨洋极速档"
         fi
     fi
@@ -585,7 +592,6 @@ configure_adaptive_network() {
 optimize_proxy_stability_and_speed() {
     log_info "开始执行 VPS 稳定性与网络吞吐深度调优（无防火墙模式 v${SCRIPT_VERSION}）..."
 
-    # 0. 安装基础依赖
     if command -v apt-get >/dev/null 2>&1; then
         DEBIAN_FRONTEND=noninteractive apt-get update -qq
         DEBIAN_FRONTEND=noninteractive apt-get install -y -qq curl iptables iproute2 chrony cron kmod procps e2fsprogs >/dev/null 2>&1
@@ -593,10 +599,8 @@ optimize_proxy_stability_and_speed() {
         dnf install -y -q curl iptables iproute chrony cronie kmod procps-ng e2fsprogs >/dev/null 2>&1
     fi
 
-    # 1. 多维自适应网络计算 (带宽 + 延迟 + 并发档位 + 物理内存 + fq软封顶)
     configure_adaptive_network "$@"
 
-    # 2. 自动探测残废 IPv6 (消除双栈域名 3.6s 超时与 Go Happy Eyeballs 300ms 回退)
     local disable_ipv6_block=""
     if ! curl -6 -s -I -m 3 https://www.gstatic.com/generate_204 >/dev/null 2>&1 && \
        ! curl -6 -s -I -m 3 https://cp.cloudflare.com/generate_204 >/dev/null 2>&1; then
@@ -613,7 +617,6 @@ net.ipv6.conf.default.disable_ipv6 = 0
 net.ipv6.conf.lo.disable_ipv6 = 0"
     fi
 
-    # 3. 清理旧冲突 sysctl 并校验内核 BBR 支持
     clean_conflicting_sysctl
     modprobe tcp_bbr 2>/dev/null || true
 
@@ -666,9 +669,10 @@ net.ipv4.udp_rmem_min = 16384
 net.ipv4.udp_wmem_min = 16384
 net.ipv4.tcp_notsent_lowat = ${TCP_NOTSENT_LOWAT}
 
-# 高并发连接复用与弱网握手容错 (SYN重试放宽至3降低多图网页裂图)
+# 高并发连接复用与弱网握手容错 (防第三方 Emby 断流假死与多图裂图)
 net.ipv4.tcp_tw_reuse = 1
 net.ipv4.tcp_fin_timeout = 15
+net.ipv4.tcp_retries2 = 10
 net.ipv4.tcp_syn_retries = 3
 net.ipv4.tcp_synack_retries = 3
 net.ipv4.tcp_orphan_retries = 1
@@ -754,26 +758,19 @@ Restart=always
 RestartSec=2s
 EOF
 
-    # 7. 智能防覆写 DNS 配置
     configure_smart_dns
-
-    # 8. 持久化最终完整状态（含 INIT_CWND、FQ_MAXRATE_MBIT、IPV6_ENABLED 与 DNS_MODE）
     save_state
 
-    # 9. 统一加载 sysctl 并显式再灌入本文件确保无覆盖
     sysctl --system >/dev/null 2>&1 || true
     sysctl -p "$SYSCTL_TARGET" >/dev/null 2>&1 || true
 
-    # 10. 应用并持久化 TCP MSS 1380/1340、自适应 initcwnd 与可选 fq maxrate
     configure_runtime_net_rules
 
-    # 11. Chrony 毫秒级网络授时 (保障 REALITY 与 TLS 严格握手时间窗口)
     log_info "配置 Chrony 毫秒级时间同步..."
     systemctl enable chrony >/dev/null 2>&1 || systemctl enable chronyd >/dev/null 2>&1 || true
     systemctl restart chrony 2>/dev/null || systemctl restart chronyd 2>/dev/null || true
     chronyc makestep >/dev/null 2>&1 || true
 
-    # 仅在 x-ui 运行时重启使其立即加载 Go 内存限制与 OOM 保护
     if systemctl is-active --quiet x-ui 2>/dev/null; then
         systemctl restart x-ui 2>/dev/null || true
     fi
@@ -789,7 +786,7 @@ verify_optimization() {
     echo ""
     echo -e "${BOLD}${CYAN}==================== VPS 调优状态自检报告 (v${SCRIPT_VERSION}) ====================${NC}"
 
-    local cc idle no_metrics frto rmem def_buf tcp_mem_raw tcp_mem_norm udp_def cur_cwnd cur_lowat cur_syn
+    local cc idle no_metrics frto rmem def_buf tcp_mem_raw tcp_mem_norm udp_def cur_cwnd cur_lowat cur_syn cur_retries2
     cc=$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null || echo "unknown")
     idle=$(sysctl -n net.ipv4.tcp_slow_start_after_idle 2>/dev/null || echo "unknown")
     no_metrics=$(sysctl -n net.ipv4.tcp_no_metrics_save 2>/dev/null || echo "unknown")
@@ -801,6 +798,7 @@ verify_optimization() {
     udp_def=$(sysctl -n net.core.rmem_default 2>/dev/null || echo "0")
     cur_lowat=$(sysctl -n net.ipv4.tcp_notsent_lowat 2>/dev/null || echo "0")
     cur_syn=$(sysctl -n net.ipv4.tcp_syn_retries 2>/dev/null || echo "0")
+    cur_retries2=$(sysctl -n net.ipv4.tcp_retries2 2>/dev/null || echo "0")
     cur_cwnd=$(ip -4 route show default 2>/dev/null | grep -oE 'initcwnd[[:space:]]+[0-9]+' | awk '{print $2}' | head -n1 || true)
 
     local def_dev="" qdisc_out="" fq_active=0 fq_rate_str="无单流限速"
@@ -836,16 +834,15 @@ verify_optimization() {
         echo -e "2. BBR + 主网卡 fq 队列   : ${RED}[FAIL] cc=${cc}, idle=${idle}, no_metrics=${no_metrics}, fq=${fq_active}${NC}"
     fi
 
-    if [[ "$rmem" == "$TCP_MAX_BUF" && "$def_buf" == "$TCP_DEF_BUF" && "$tcp_mem_norm" == "$TCP_MEM_PAGES" && "$cur_lowat" == "$TCP_NOTSENT_LOWAT" && "$cur_syn" == "3" ]]; then
-        echo -e "3. TCP 窗口与弱网容错     : ${GREEN}[PASS] TCP上限=${rmem_mb}MB, 初始=${def_kb}KB, notsent=${lowat_kb}KB, SYN重试=${cur_syn}, UDP=${udp_kb}KB${NC}"
+    if [[ "$rmem" == "$TCP_MAX_BUF" && "$def_buf" == "$TCP_DEF_BUF" && "$tcp_mem_norm" == "$TCP_MEM_PAGES" && "$cur_lowat" == "$TCP_NOTSENT_LOWAT" && "$cur_syn" == "3" && "$cur_retries2" == "10" ]]; then
+        echo -e "3. TCP 窗口与弱网容错     : ${GREEN}[PASS] TCP上限=${rmem_mb}MB, 初始=${def_kb}KB, notsent=${lowat_kb}KB, retries2=${cur_retries2}, SYN=${cur_syn}, UDP=${udp_kb}KB${NC}"
         echo -e "   • 内核 tcp_mem 全局硬顶  : ${tcp_mem_norm} 页"
     else
         echo -e "3. TCP 窗口与弱网容错     : ${RED}[FAIL] 参数不匹配（可能被其他 /etc/sysctl.d/*.conf 覆盖）${NC}"
-        echo -e "   • 实际值: rmem=${rmem_mb}MB, 初始=${def_kb}KB, notsent=${lowat_kb}KB, SYN重试=${cur_syn}, tcp_mem=[${tcp_mem_norm}]"
-        echo -e "   • 预期值: rmem=$((TCP_MAX_BUF/1048576))MB, 初始=$((TCP_DEF_BUF/1024))KB, notsent=$((TCP_NOTSENT_LOWAT/1024))KB, SYN重试=3, tcp_mem=[${TCP_MEM_PAGES}]"
+        echo -e "   • 实际值: rmem=${rmem_mb}MB, 初始=${def_kb}KB, notsent=${lowat_kb}KB, retries2=${cur_retries2}, SYN=${cur_syn}, tcp_mem=[${tcp_mem_norm}]"
+        echo -e "   • 预期值: rmem=$((TCP_MAX_BUF/1048576))MB, 初始=$((TCP_DEF_BUF/1024))KB, notsent=$((TCP_NOTSENT_LOWAT/1024))KB, retries2=10, SYN=3, tcp_mem=[${TCP_MEM_PAGES}]"
     fi
 
-    # 4. 自适应 initcwnd + 真实 DNS 生效校验 + 出站连通性
     local net_ok=0
     curl -s -I -m 3 https://www.gstatic.com/generate_204 2>/dev/null | grep -q "204" && net_ok=1
 
@@ -921,24 +918,22 @@ verify_optimization() {
         echo -e "4. 首屏加速 + 智能DNS连通 : ${YELLOW}[WARN] initcwnd=${cur_cwnd:-默认}(预期${INIT_CWND:-20}), DNS=${dns_desc}(ok=${dns_ok}), 204连通=${net_ok}${NC}"
     fi
 
-    # 5. TCP MSS 1380 (IPv4) / 1340 (双栈 IPv6) 钳制
     local mss4_ok=0 mss6_ok=1
-    iptables -t mangle -L POSTROUTING -n 2>/dev/null | grep -q "TCPMSS set 1380" && mss4_ok=1
+    iptables -t mangle -C POSTROUTING ! -o lo -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --set-mss 1380 2>/dev/null && mss4_ok=1
     if [[ "${IPV6_ENABLED:-0}" == "1" ]]; then
         mss6_ok=0
-        ip6tables -t mangle -L POSTROUTING -n 2>/dev/null | grep -q "TCPMSS set 1340" && mss6_ok=1
+        ip6tables -t mangle -C POSTROUTING ! -o lo -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --set-mss 1340 2>/dev/null && mss6_ok=1
     fi
     if [[ "$mss4_ok" -eq 1 && "$mss6_ok" -eq 1 ]]; then
         if [[ "${IPV6_ENABLED:-0}" == "1" ]]; then
-            echo -e "5. TCP MSS 隧道防分片     : ${GREEN}[PASS] IPv4=1380, IPv6=1340 已生效并持久化${NC}"
+            echo -e "5. TCP MSS 隧道防分片     : ${GREEN}[PASS] IPv4=1380, IPv6=1340 (! -o lo) 已生效并持久化${NC}"
         else
-            echo -e "5. TCP MSS 隧道防分片     : ${GREEN}[PASS] IPv4=1380 已生效（残废 IPv6 已禁用）${NC}"
+            echo -e "5. TCP MSS 隧道防分片     : ${GREEN}[PASS] IPv4=1380 (! -o lo) 已生效（残废 IPv6 已禁用）${NC}"
         fi
     else
         echo -e "5. TCP MSS 隧道防分片     : ${RED}[FAIL] IPv4=${mss4_ok}, IPv6双栈=${mss6_ok}${NC}"
     fi
 
-    # 6. Swap 与 x-ui 真实守护状态核验
     local swap_total xui_oom xui_nofile xui_env xui_gomem="未设置"
     swap_total=$(free -h 2>/dev/null | awk '/^Swap:/ {print $2}')
     if systemctl list-unit-files x-ui.service >/dev/null 2>&1 || [[ -f /etc/systemd/system/x-ui.service ]]; then
@@ -956,7 +951,6 @@ verify_optimization() {
         echo -e "6. Swap & x-ui 防爆保护   : ${GREEN}[PASS] Swap=${swap_total:-0B} (未安装 x-ui，防爆配置已预置)${NC}"
     fi
 
-    # 7. Chrony NTP 时间同步
     if systemctl is-active --quiet chrony 2>/dev/null || systemctl is-active --quiet chronyd 2>/dev/null; then
         echo -e "7. Chrony 毫秒级时间同步  : ${GREEN}[PASS] 运行中 (保障 REALITY/TLS 握手)${NC}"
     else

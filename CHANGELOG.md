@@ -2,6 +2,13 @@
 
 All notable changes to this project will be documented in this file.
 
+## [v1.19.6] - 2026-12-01
+
+### 新增与优化
+- **MSS 钳制精准限定外发接口 (`! -o lo`)**：IPv4 TCP MSS 1380 与 IPv6 TCP MSS 1340 规则统一添加 `! -o lo` 排除环回接口，并在运行脚本时自动清理不带 `! -o lo` 的旧规则。
+- **防第三方长流卡死 (`tcp_retries2 = 10`)**：写入 `net.ipv4.tcp_retries2 = 10`，防止第三方 Emby 等流媒体连接断流假死，并纳入自检第 3 项严格核验。
+- **大内存近程千兆 `tcp_notsent_lowat` 扩容**：当内存 `> 1500MB`、并发档位为 `1` 且 `BW_MBPS >= 1000 && RTT_MS <= 50` 时，将 `tcp_notsent_lowat` 自动提升至 `128KB`（131072）。
+
 ## [v1.19.5] - 2026-11-21
 
 ### 修复
