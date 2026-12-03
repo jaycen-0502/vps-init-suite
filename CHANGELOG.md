@@ -2,6 +2,12 @@
 
 All notable changes to this project will be documented in this file.
 
+## [v1.19.8] - 2026-12-03
+
+### 新增与优化
+- **3x-ui Xray 连接策略安全调优（菜单 `4` / `--xui-policy`）**：内置 `tune_xui_policy_menu`，支持自动发现 `x-ui.db`、缺失 `python3` 时自动安装、基于 SQLite `.backup()` 与 `PRAGMA integrity_check` 的全量校验备份（存放在 `/var/lib/vps-init-suite/backups/xui-policy`）；安全下发稳态参数 `handshake=8`、`connIdle=600`、`uplinkOnly=2`、`downlinkOnly=10`（`>=1800MB` 内存同步设置 `bufferSize=1024`），写入或重启 `x-ui` 异常时自动回滚并支持菜单一键恢复。
+- **自检第 4 项与入口增强**：`verify_optimization()` 在双栈启用（`IPV6_ENABLED=1`）时同步核验 IPv4 与 IPv6 默认路由 `initcwnd`；新增 `--check` 参数支持直接执行系统状态自检。
+
 ## [v1.19.7] - 2026-12-03
 
 ### 新增与优化

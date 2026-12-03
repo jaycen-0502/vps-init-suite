@@ -1,14 +1,14 @@
 # vps-init-suite
 
-> **纯净无防火墙 · 稳定满速版 Linux VPS 网络调优套件（v1.19.7）**  
-> 专为代理节点（3x-ui / Xray / sing-box）与跨境高吞吐低抖动场景设计，**不启用任何防火墙拦截（端口全通）**，按「带宽 + 延迟 + 并发规模 + 物理内存 + 防撞墙软封顶」多维自适应计算内核参数，并内置严格 7 项自检。
+> **纯净无防火墙 · 稳定满速版 Linux VPS 网络调优套件（v1.19.8）**  
+> 专为代理节点（3x-ui / Xray / sing-box）与跨境高吞吐低抖动场景设计，**不启用任何防火墙拦截（端口全通）**，按「带宽 + 延迟 + 并发规模 + 物理内存 + 防撞墙软封顶」多维自适应计算内核参数，并内置严格 7 项自检与 `3x-ui` 策略安全调优。
 
 * **适用系统**：Debian 12 / 13、Ubuntu 22.04 / 24.04、RHEL / AlmaLinux / Rocky 8 / 9
 * **适用机型**：512MB / 1C1G 小内存机至大内存高带宽机器，兼容单队列与多核 `mq` 多队列网卡
 
 ---
 
-## ✨ 核心特性（v1.19.7）
+## ✨ 核心特性（v1.19.8）
 
 1. **2.5× BDP 精细窗口算法**：抵消内核元数据开销，新增 **12MB / 24MB** 过渡档；极速档自动启用 `tcp_adv_win_scale=2`（释放 75% 缓冲为可用通告窗口，1C1G 封顶 12MB 仍享 9MB 真实窗口），高并发档保持 `1` 防 OOM。
 2. **免重启即时 `fq` + 智能防撞墙单流软封顶（`fq maxrate`）**：针对 200M / 250M / 500M 等中小端口跨洋机房硬限速墙，`smart` 模式自动按 90% 施加单流软封顶压低重传；1G / 近程不限速机器也会立即将 `fq_codel`/`pfifo_fast` 无损切为 `fq`（兼容单队列与多核 `mq` 网卡），无需重启直接生效。
@@ -62,6 +62,12 @@ bash <(curl -fsSL "https://raw.githubusercontent.com/jaycen-0502/vps-init-suite/
 
 # 示例 5: 一键默认无人值守（无 curl 自动安装，等同 500 160 1 smart）
 (command -v curl >/dev/null 2>&1 || (apt-get update -qq && apt-get install -y curl) || dnf install -y curl || yum install -y curl) && bash <(curl -fsSL "https://raw.githubusercontent.com/jaycen-0502/vps-init-suite/main/init.sh?t=$(date +%s)") --auto
+
+# 示例 6: 安全调优 3x-ui Xray 连接策略（Emby 稳态 + 自动数据库备份与失败回滚）
+bash <(curl -fsSL "https://raw.githubusercontent.com/jaycen-0502/vps-init-suite/main/init.sh?t=$(date +%s)") --xui-policy
+
+# 示例 7: 仅运行 7 项系统调优状态严格自检（只读校验，不改动当前配置）
+bash <(curl -fsSL "https://raw.githubusercontent.com/jaycen-0502/vps-init-suite/main/init.sh?t=$(date +%s)") --check
 ```
 
 > **提示**：向后兼容 3 参数调用；不传第 4 参数时默认启用 `smart` 策略。如果自检第 2 项提示主网卡当前非 `fq` 队列（常见于全新开机的系统），请执行一次 `reboot` 让 `fq` 队列和 BBR pacing 彻底生效。
@@ -137,6 +143,10 @@ tc -s qdisc show dev "$DEV"
 ---
 
 ## 📝 更新日志
+
+### v1.19.8
+* **3x-ui Xray 连接策略安全调优模块（菜单 `4` / `--xui-policy`）**：自动定位 `x-ui.db` 并用 SQLite `.backup()` 创建带 `PRAGMA integrity_check` 校验的备份，一键应用 Emby + 网页稳态策略（`handshake=8`, `connIdle=600`, `uplinkOnly=2`, `downlinkOnly=10`；`>=1800MB` 内存同步设置 `bufferSize=1024`，`1G` 机器保持默认防 OOM），支持修改前后只读预览、一键恢复备份以及启动异常自动回滚；缺少 `python3` 时自动安装。
+* **新增 `--check` 只读自检入口与双栈 `initcwnd` 核验**：自检第 4 项在 `IPV6_ENABLED=1` 时同步核验 IPv4/IPv6 默认路由 `initcwnd`，并支持 `init.sh --check` 直接执行自检。
 
 ### v1.19.7
 * **免重启即时激活 `fq` 队列**：修正 1G / 亚太近程等 `FQ_MAXRATE=0` 场景下未主动替换默认 `fq_codel`/`pfifo_fast` 队列的问题，运行后即刻生效 BBR + FQ Pacing（兼容单队列及 `mq 0:` 多队列）。

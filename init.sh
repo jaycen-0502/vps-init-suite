@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
 # ==============================================================================
-# 项目名称: vps-init-suite (init.sh) - 纯净无防火墙稳定满速版 (v1.19.7)
+# 项目名称: vps-init-suite (init.sh) - 纯净无防火墙稳定满速版 (v1.19.8)
 # 适用系统: Debian 12/13, Ubuntu 22.04/24.04, RHEL/AlmaLinux/Rocky 8/9
 # 项目地址: https://github.com/jaycen-0502/vps-init-suite
 # ==============================================================================
 
 set -u
 
-readonly SCRIPT_VERSION="1.19.7"
+readonly SCRIPT_VERSION="1.19.8"
 readonly SYSCTL_TARGET="/etc/sysctl.d/99-zzz-vps-init.conf"
 readonly STATE_FILE="/etc/default/vps-init-opt"
 readonly RUNTIME_SCRIPT="/usr/local/sbin/vps-init-runtime.sh"
@@ -17,6 +17,7 @@ readonly XUI_DROPIN_FILE="${XUI_DROPIN_DIR}/99-vps-init-opt.conf"
 readonly RESOLVED_DROPIN_DIR="/etc/systemd/resolved.conf.d"
 readonly RESOLVED_DROPIN_FILE="${RESOLVED_DROPIN_DIR}/99-vps-init-dns.conf"
 readonly BACKUP_ROOT="/var/lib/vps-init-suite/backups"
+readonly XUI_POLICY_BACKUP_DIR="${BACKUP_ROOT}/xui-policy"
 
 RED='\033[0;31m'
 GREEN='\033[0;32m'
@@ -48,6 +49,19 @@ ensure_curl() {
         yum install -y -q curl >/dev/null 2>&1
     fi
     command -v curl >/dev/null 2>&1 || log_warn "自动安装 curl 失败，请手动执行 apt-get install -y curl 或 dnf install -y curl。"
+}
+
+ensure_python3() {
+    command -v python3 >/dev/null 2>&1 && return 0
+    log_info "未检测到 python3，正在自动安装以安全读写 3x-ui 数据库..."
+    if command -v apt-get >/dev/null 2>&1; then
+        DEBIAN_FRONTEND=noninteractive apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq python3 >/dev/null 2>&1
+    elif command -v dnf >/dev/null 2>&1; then
+        dnf install -y -q python3 >/dev/null 2>&1
+    elif command -v yum >/dev/null 2>&1; then
+        yum install -y -q python3 >/dev/null 2>&1
+    fi
+    command -v python3 >/dev/null 2>&1
 }
 
 prompt_read() {
@@ -967,10 +981,21 @@ verify_optimization() {
         fi
     fi
 
-    if [[ "$cur_cwnd" == "${INIT_CWND:-20}" && "$dns_ok" -eq 1 && "$net_ok" -eq 1 ]]; then
-        echo -e "4. 首屏加速 + 智能DNS连通 : ${GREEN}[PASS] initcwnd=${cur_cwnd}, DNS=${dns_desc}, 204秒返${NC}"
+    local cwnd_ok=0 cwnd_desc="initcwnd=${cur_cwnd:-默认}"
+    if [[ "$cur_cwnd" == "${INIT_CWND:-20}" ]]; then
+        cwnd_ok=1
+    fi
+    if [[ "${IPV6_ENABLED:-0}" == "1" ]]; then
+        local cur_cwnd6
+        cur_cwnd6=$(ip -6 route show default 2>/dev/null | grep -oE 'initcwnd[[:space:]]+[0-9]+' | awk '{print $2}' | head -n1 || true)
+        cwnd_desc="initcwnd(v4=${cur_cwnd:-默认}/v6=${cur_cwnd6:-默认})"
+        [[ "$cur_cwnd6" == "${INIT_CWND:-20}" ]] || cwnd_ok=0
+    fi
+
+    if [[ "$cwnd_ok" -eq 1 && "$dns_ok" -eq 1 && "$net_ok" -eq 1 ]]; then
+        echo -e "4. 首屏加速 + 智能DNS连通 : ${GREEN}[PASS] ${cwnd_desc}, DNS=${dns_desc}, 204秒返${NC}"
     else
-        echo -e "4. 首屏加速 + 智能DNS连通 : ${YELLOW}[WARN] initcwnd=${cur_cwnd:-默认}(预期${INIT_CWND:-20}), DNS=${dns_desc}(ok=${dns_ok}), 204连通=${net_ok}${NC}"
+        echo -e "4. 首屏加速 + 智能DNS连通 : ${YELLOW}[WARN] ${cwnd_desc}(预期${INIT_CWND:-20}), DNS=${dns_desc}(ok=${dns_ok}), 204连通=${net_ok}${NC}"
     fi
 
     local mss4_ok=0 mss6_ok=1
@@ -1028,6 +1053,213 @@ install_3xui() {
 }
 
 # ==============================================================================
+# 核心模块 4: 3x-ui Xray 连接策略安全调优（带自动校验备份与失败自动回滚）
+# ==============================================================================
+find_xui_db() {
+    local candidate
+    for candidate in /etc/x-ui/x-ui.db /usr/local/x-ui/x-ui.db; do
+        if [[ -f "$candidate" ]]; then
+            printf '%s\n' "$candidate"
+            return 0
+        fi
+    done
+    return 1
+}
+
+xui_policy_show() {
+    local db_path="$1"
+    python3 - "$db_path" <<'PY'
+import json, sqlite3, sys
+db = sys.argv[1]
+conn = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
+row = conn.execute("SELECT value FROM settings WHERE key='xrayTemplateConfig'").fetchone()
+conn.close()
+if not row or not row[0]:
+    print("未在数据库中找到 xrayTemplateConfig 配置。")
+    sys.exit(0)
+cfg = json.loads(row[0])
+lvl0 = cfg.get("policy", {}).get("levels", {}).get("0", {})
+print(json.dumps(lvl0, indent=2, ensure_ascii=False))
+PY
+}
+
+xui_policy_backup_db() {
+    local src_db="$1" dst_db="$2"
+    python3 - "$src_db" "$dst_db" <<'PY'
+import sqlite3, sys
+src = sqlite3.connect(sys.argv[1])
+dst = sqlite3.connect(sys.argv[2])
+with dst:
+    src.backup(dst)
+chk = dst.execute("PRAGMA integrity_check").fetchone()
+dst.close()
+src.close()
+if not chk or str(chk[0]).lower() != "ok":
+    sys.exit(1)
+PY
+}
+
+xui_policy_apply_preset() {
+    local db_path="$1" handshake="$2" conn_idle="$3" uplink="$4" downlink="$5" buf_size="$6"
+    local was_active=0 backup_file
+
+    mkdir -p "$XUI_POLICY_BACKUP_DIR"
+    chmod 0700 "$XUI_POLICY_BACKUP_DIR"
+    backup_file="${XUI_POLICY_BACKUP_DIR}/x-ui-$(date +%Y%m%d-%H%M%S).db"
+
+    if systemctl is-active --quiet x-ui 2>/dev/null; then
+        was_active=1
+        log_info "正在暂停 x-ui.service 以安全备份并写入数据库..."
+        systemctl stop x-ui 2>/dev/null || true
+    fi
+
+    if ! xui_policy_backup_db "$db_path" "$backup_file"; then
+        log_err "数据库备份或完整性校验失败，已终止修改！"
+        (( was_active )) && systemctl start x-ui 2>/dev/null || true
+        return 1
+    fi
+    log_ok "已创建并校验数据库备份: ${backup_file}"
+
+    if ! python3 - "$db_path" "$handshake" "$conn_idle" "$uplink" "$downlink" "$buf_size" <<'PY'
+import json, sqlite3, sys
+db = sys.argv[1]
+handshake, conn_idle, uplink, downlink, buf_size = map(int, sys.argv[2:7])
+conn = sqlite3.connect(db)
+cur = conn.cursor()
+row = cur.execute("SELECT value FROM settings WHERE key='xrayTemplateConfig'").fetchone()
+if not row or not row[0]:
+    conn.close()
+    sys.exit(2)
+cfg = json.loads(row[0])
+lvl0 = cfg.setdefault("policy", {}).setdefault("levels", {}).setdefault("0", {})
+lvl0["handshake"] = handshake
+lvl0["connIdle"] = conn_idle
+lvl0["uplinkOnly"] = uplink
+lvl0["downlinkOnly"] = downlink
+if buf_size > 0:
+    lvl0["bufferSize"] = buf_size
+new_val = json.dumps(cfg, indent=2, ensure_ascii=False)
+cur.execute("UPDATE settings SET value=? WHERE key='xrayTemplateConfig'", (new_val,))
+conn.commit()
+conn.close()
+PY
+    then
+        log_err "写入 Xray Policy 失败，正在自动回滚至备份..."
+        xui_policy_backup_db "$backup_file" "$db_path" 2>/dev/null || cp -a "$backup_file" "$db_path"
+        (( was_active )) && systemctl start x-ui 2>/dev/null || true
+        return 1
+    fi
+
+    if (( was_active )); then
+        if systemctl start x-ui 2>/dev/null && sleep 2 && systemctl is-active --quiet x-ui 2>/dev/null; then
+            log_ok "3x-ui Xray 连接策略已更新并重启生效！"
+        else
+            log_err "修改后 x-ui 启动异常，正在自动回滚数据库并恢复服务..."
+            systemctl stop x-ui 2>/dev/null || true
+            xui_policy_backup_db "$backup_file" "$db_path" 2>/dev/null || cp -a "$backup_file" "$db_path"
+            systemctl start x-ui 2>/dev/null || true
+            return 1
+        fi
+    else
+        log_ok "3x-ui Xray 连接策略已写入（x-ui 当前未运行，下次启动时生效）。"
+    fi
+
+    echo "当前 policy.levels.0 配置："
+    xui_policy_show "$db_path"
+}
+
+xui_policy_restore_latest() {
+    local db_path="$1" latest_backup was_active=0
+    latest_backup=$(find "$XUI_POLICY_BACKUP_DIR" -maxdepth 1 -type f -name 'x-ui-*.db' 2>/dev/null | sort -r | head -n1 || true)
+    if [[ -z "$latest_backup" ]]; then
+        log_warn "未在 ${XUI_POLICY_BACKUP_DIR} 找到历史备份文件。"
+        return 1
+    fi
+
+    local confirm=""
+    log_warn "即将从备份恢复 3x-ui 数据库: ${latest_backup}"
+    prompt_read "确认恢复吗？[y/N]: " confirm
+    [[ "$confirm" =~ ^[yY]$ ]] || { log_info "已取消恢复。"; return 0; }
+
+    if systemctl is-active --quiet x-ui 2>/dev/null; then
+        was_active=1
+        systemctl stop x-ui 2>/dev/null || true
+    fi
+
+    if xui_policy_backup_db "$latest_backup" "$db_path"; then
+        (( was_active )) && systemctl start x-ui 2>/dev/null || true
+        log_ok "已成功恢复数据库备份: ${latest_backup}"
+    else
+        log_err "恢复数据库备份失败，请手动检查 ${latest_backup}。"
+        (( was_active )) && systemctl start x-ui 2>/dev/null || true
+        return 1
+    fi
+}
+
+tune_xui_policy_menu() {
+    local db_path=""
+    if ! db_path=$(find_xui_db); then
+        log_warn "未检测到 3x-ui 数据库（/etc/x-ui/x-ui.db 或 /usr/local/x-ui/x-ui.db），跳过操作。"
+        return 0
+    fi
+    if ! ensure_python3; then
+        log_err "缺少 python3，无法安全编辑 3x-ui SQLite 数据库。"
+        return 1
+    fi
+
+    local mem_mb rec_buf=0 buf_label="保持默认(1G防OOM)"
+    mem_mb=$(awk '/^MemTotal:/ {print int($2/1024)}' /proc/meminfo 2>/dev/null || echo 1024)
+    if (( mem_mb >= 1800 )); then
+        rec_buf=1024
+        buf_label="1024 KB (大内存4K加速)"
+    fi
+
+    while true; do
+        echo ""
+        echo -e "${CYAN}${BOLD}---------- 3x-ui Xray 连接策略安全调优 ----------${NC}"
+        echo "  数据库路径: ${db_path} | 本机内存: ${mem_mb} MB"
+        echo -e "  ${GREEN}1.${NC} 应用 Emby + 日常上网稳态策略 ${YELLOW}[推荐]${NC}"
+        echo "     (handshake=8, connIdle=600, uplinkOnly=2, downlinkOnly=10, bufferSize=${buf_label})"
+        echo -e "  ${GREEN}2.${NC} 查看当前 Xray policy.levels.0（只读）"
+        echo -e "  ${GREEN}3.${NC} 恢复最近一次自动备份"
+        echo -e "  ${RED}0.${NC} 返回主菜单"
+        echo "-------------------------------------------------"
+
+        local sub_choice=""
+        prompt_read "请选择 [0-3]: " sub_choice
+        case "$sub_choice" in
+            1)
+                echo ""
+                echo "修改前的 policy.levels.0："
+                xui_policy_show "$db_path"
+                local confirm=""
+                log_warn "即将备份数据库、更新上述 Policy 并平滑重启 x-ui（现有代理连接会短暂重连）。"
+                prompt_read "确认继续吗？[y/N]: " confirm
+                if [[ "$confirm" =~ ^[yY]$ ]]; then
+                    xui_policy_apply_preset "$db_path" 8 600 2 10 "$rec_buf"
+                else
+                    log_info "已取消修改。"
+                fi
+                ;;
+            2)
+                echo ""
+                echo "当前 policy.levels.0："
+                xui_policy_show "$db_path"
+                ;;
+            3)
+                xui_policy_restore_latest "$db_path"
+                ;;
+            0)
+                return 0
+                ;;
+            *)
+                log_warn "无效输入，请输入 0 到 3。"
+                ;;
+        esac
+    done
+}
+
+# ==============================================================================
 # 主交互式菜单
 # ==============================================================================
 show_menu() {
@@ -1041,12 +1273,13 @@ show_menu() {
         echo -e "  ${GREEN}1.${NC} 一键全套深度调优 ${BOLD}(带宽/RTT/并发/fq封顶自适应 + 严格自检)${NC} ${YELLOW}[推荐]${NC}"
         echo -e "  ${GREEN}2.${NC} 运行系统调优状态一键自检"
         echo -e "  ${GREEN}3.${NC} 一键安装 / 更新 3x-ui 面板"
+        echo -e "  ${GREEN}4.${NC} 安全调优 3x-ui Xray 连接策略 ${BOLD}(Emby防断流 + 自动备份回滚)${NC}"
         echo -e "  ${RED}0.${NC} 退出脚本"
         echo ""
         echo "--------------------------------------------------------------"
 
         local choice=""
-        prompt_read "请输入操作编号 [0-3]: " choice
+        prompt_read "请输入操作编号 [0-4]: " choice
         echo ""
 
         case "$choice" in
@@ -1063,12 +1296,16 @@ show_menu() {
                 install_3xui
                 prompt_read "按回车键返回主菜单..." _
                 ;;
+            4)
+                tune_xui_policy_menu
+                prompt_read "按回车键返回主菜单..." _
+                ;;
             0)
                 log_info "已退出 vps-init-suite。"
                 exit 0
                 ;;
             *)
-                log_warn "无效输入，请输入 0 到 3 之间的数字！"
+                log_warn "无效输入，请输入 0 到 4 之间的数字！"
                 sleep 1
                 ;;
         esac
@@ -1076,11 +1313,17 @@ show_menu() {
 }
 
 # ==============================================================================
-# 脚本入口 (支持直接传参、--auto 无人值守模式与交互菜单)
+# 脚本入口 (支持直接传参、--auto、--xui-policy、--check 与交互菜单)
 # ==============================================================================
 check_root
 if [[ "${1:-}" == "--auto" ]] || [[ "${1:-}" == "-y" ]]; then
     optimize_proxy_stability_and_speed 500 160 1 smart
+    verify_optimization
+    exit 0
+elif [[ "${1:-}" == "--xui-policy" ]]; then
+    tune_xui_policy_menu
+    exit 0
+elif [[ "${1:-}" == "--check" ]]; then
     verify_optimization
     exit 0
 elif [[ "${1:-}" =~ ^[0-9]+$ ]]; then
