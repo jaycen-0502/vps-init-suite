@@ -2,6 +2,14 @@
 
 All notable changes to this project will be documented in this file.
 
+## [v1.19.7] - 2026-12-03
+
+### 新增与优化
+- **免重启即时激活 `fq` 队列**：`configure_runtime_net_rules()` 在 `FQ_MAXRATE_MBIT=0` 且主网卡尚未切为 `fq` 时也会立即无损切换为 `fq`（兼容 `mq 0:` 多队列自动升级 `handle 1: mq`），运行后即刻生效 BBR + FQ Pacing。
+- **Emby 暂停续播保活与窗口释放**：`net.ipv4.tcp_keepalive_time` 缩短为 `90`、`tcp_keepalive_intvl` 为 `10`，避免家用/运营商 NAT 超时断流；极速档启用 `net.ipv4.tcp_adv_win_scale = 2`（高并发档保持 `1`），并在 `IPV6_ENABLED=1` 时同步设置 IPv6 默认路由 `initcwnd` / `initrwnd`。
+- **多核单队列网卡 RPS 负载均衡**：对 `2 <= CPU_CORES <= 32` 且仅 `1` 个 `rx-*` 队列的网卡自动写入 `rps_cpus` 掩码与 `rps_flow_cnt = 4096`（配合 `net.core.rps_sock_flow_entries = 32768`），防止高码率 Emby 压爆单核 `CPU0`。
+- **严格自检增强**：第 2 项增加 `RPS=已均衡` 状态显示；第 3 项新增 `tcp_keepalive_time == 90` 校验。
+
 ## [v1.19.6] - 2026-12-01
 
 ### 新增与优化

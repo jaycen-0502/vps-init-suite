@@ -1,6 +1,6 @@
 # vps-init-suite
 
-> **纯净无防火墙 · 稳定满速版 Linux VPS 网络调优套件（v1.19.6）**  
+> **纯净无防火墙 · 稳定满速版 Linux VPS 网络调优套件（v1.19.7）**  
 > 专为代理节点（3x-ui / Xray / sing-box）与跨境高吞吐低抖动场景设计，**不启用任何防火墙拦截（端口全通）**，按「带宽 + 延迟 + 并发规模 + 物理内存 + 防撞墙软封顶」多维自适应计算内核参数，并内置严格 7 项自检。
 
 * **适用系统**：Debian 12 / 13、Ubuntu 22.04 / 24.04、RHEL / AlmaLinux / Rocky 8 / 9
@@ -8,11 +8,11 @@
 
 ---
 
-## ✨ 核心特性（v1.19.6）
+## ✨ 核心特性（v1.19.7）
 
-1. **2.5× BDP 精细窗口算法**：抵消 Linux `tcp_adv_win_scale=1` 约 50% 的内核元数据开销，新增 **12MB / 24MB** 过渡档，200M–500M 跨洋机器如实填参即可一步命中甜点；1G 小内存自动安全封顶防 OOM。
-2. **智能防撞墙单流软封顶（`fq maxrate`）**：针对 200M / 250M / 500M 等中小端口跨洋机房常见的硬限速墙（Policer），默认 `smart` 模式自动按 90% 带宽施加单流软封顶，将 BBR 探速压在限速墙下方，实测可将满载重传率从 3%+ 压降至接近 `0.00%`；兼容单队列与多核 `mq` 网卡。
-3. **跨洋自适应 `initcwnd` + 弱网多图容错**：亚太近程自动用 `32` 保证多图秒开，跨洋（≥100ms）降为 `20` 防止首包突发丢包，高并发档收紧为 `16`；`tcp_syn_retries` / `tcp_synack_retries` 放宽至 `3`、`tcp_retries2` 收敛至 `10`，降低晚高峰多图网页裂图与第三方长流假死；大内存极速档 `tcp_notsent_lowat` 放宽至 `64KB`（`≥1G` 近程 `≤50ms` 放宽至 `128KB`）。
+1. **2.5× BDP 精细窗口算法**：抵消内核元数据开销，新增 **12MB / 24MB** 过渡档；极速档自动启用 `tcp_adv_win_scale=2`（释放 75% 缓冲为可用通告窗口，1C1G 封顶 12MB 仍享 9MB 真实窗口），高并发档保持 `1` 防 OOM。
+2. **免重启即时 `fq` + 智能防撞墙单流软封顶（`fq maxrate`）**：针对 200M / 250M / 500M 等中小端口跨洋机房硬限速墙，`smart` 模式自动按 90% 施加单流软封顶压低重传；1G / 近程不限速机器也会立即将 `fq_codel`/`pfifo_fast` 无损切为 `fq`（兼容单队列与多核 `mq` 网卡），无需重启直接生效。
+3. **Emby 看剧与多图网页深度优化**：极速缩短 `tcp_keepalive_time=90`（`intvl=10`），专治暂停看剧 2–3 分钟后 NAT 断链假死；多核单接收队列网卡自动启用 **RPS 软中断负载均衡**，防止高码率 4K 视频压爆 CPU0；亚太/跨洋/高并发自适应 `initcwnd`（支持 IPv4/IPv6 双栈同步），`tcp_syn_retries`/`tcp_synack_retries`=`3`、`tcp_retries2`=`10` 降裂图防断流。
 4. **智能防覆写 ECS DNS**：自动适配 `systemd-resolved`（开启 0ms 本地缓存并从 `systemd-networkd` / `NetworkManager` 拦截 DHCP 抢占）或 `resolv.conf` 加锁，统一配置 `8.8.8.8` 主用 / `1.1.1.1` 备用。
 5. **双栈防黑洞与 MSS 钳制**：自动探测残废 IPv6 并内核禁用，避免 3.6s 超时假死；有效双栈则同步开启 IPv4 `1380` / IPv6 `1340` TCP MSS 钳制防分片。
 6. **防爆内存守护与精准授时**：按磁盘余量自动创建 1G–2G Swap（跳过 LXC/OpenVZ），为 `x-ui` 注入自适应 `GOMEMLIMIT` / `GOGC` / `OOMScoreAdjust`，限制 `journald` 日志体积，配置 Chrony 毫秒级时间同步保障 REALITY / TLS 握手。
@@ -137,6 +137,11 @@ tc -s qdisc show dev "$DEV"
 ---
 
 ## 📝 更新日志
+
+### v1.19.7
+* **免重启即时激活 `fq` 队列**：修正 1G / 亚太近程等 `FQ_MAXRATE=0` 场景下未主动替换默认 `fq_codel`/`pfifo_fast` 队列的问题，运行后即刻生效 BBR + FQ Pacing（兼容单队列及 `mq 0:` 多队列）。
+* **Emby 暂停保活与窗口优化**：将 `tcp_keepalive_time` 缩短至 `90s`（`intvl=10`）防止看剧暂停几分钟后 NAT 过期假死；极速档配置 `tcp_adv_win_scale=2` 释放 75% 窗口（高并发档保持 `1`），同步支持双栈 IPv6 默认路由 `initcwnd`。
+* **多核单队列网卡 RPS 软中断均衡**：在 `2–32 核` 且仅单接收队列的网卡上自动开启 RPS（`rps_flow_cnt=4096`、`rps_sock_flow_entries=32768`），避免高码率 4K 流媒体压满单核 `CPU0`；自检第 2、3 项新增 `RPS` 与 `ka=90s` 核验。
 
 ### v1.19.6
 * **MSS 钳制排除环回口（`! -o lo`）**：IPv4 TCP MSS 1380 与双栈 IPv6 TCP MSS 1340 规则统一增加 `! -o lo` 限定（并自动清理旧版未带 `! -o lo` 的规则），防止误伤本机内部回环通信。

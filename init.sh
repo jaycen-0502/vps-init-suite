@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
 # ==============================================================================
-# 项目名称: vps-init-suite (init.sh) - 纯净无防火墙稳定满速版 (v1.19.6)
+# 项目名称: vps-init-suite (init.sh) - 纯净无防火墙稳定满速版 (v1.19.7)
 # 适用系统: Debian 12/13, Ubuntu 22.04/24.04, RHEL/AlmaLinux/Rocky 8/9
 # 项目地址: https://github.com/jaycen-0502/vps-init-suite
 # ==============================================================================
 
 set -u
 
-readonly SCRIPT_VERSION="1.19.6"
+readonly SCRIPT_VERSION="1.19.7"
 readonly SYSCTL_TARGET="/etc/sysctl.d/99-zzz-vps-init.conf"
 readonly STATE_FILE="/etc/default/vps-init-opt"
 readonly RUNTIME_SCRIPT="/usr/local/sbin/vps-init-runtime.sh"
@@ -80,6 +80,7 @@ TCP_MAX_BUF=12582912
 TCP_DEF_BUF=32768
 TCP_MEM_PAGES="20480 40960 71680"
 TCP_NOTSENT_LOWAT=32768
+TCP_ADV_WIN_SCALE=2
 BACKLOG_LIMIT=4096
 CONNTRACK_MAX=65536
 NOFILE_LIMIT=65535
@@ -106,6 +107,7 @@ TCP_MAX_BUF=${TCP_MAX_BUF}
 TCP_DEF_BUF=${TCP_DEF_BUF}
 TCP_MEM_PAGES="${TCP_MEM_PAGES}"
 TCP_NOTSENT_LOWAT=${TCP_NOTSENT_LOWAT}
+TCP_ADV_WIN_SCALE=${TCP_ADV_WIN_SCALE}
 BACKLOG_LIMIT=${BACKLOG_LIMIT}
 CONNTRACK_MAX=${CONNTRACK_MAX}
 NOFILE_LIMIT=${NOFILE_LIMIT}
@@ -265,7 +267,7 @@ EOF
 }
 
 # ==============================================================================
-# 运行时网络规则持久化（IPv4/v6 MSS + 自适应 initcwnd + 可选 fq maxrate 软封顶）
+# 运行时网络规则持久化（IPv4/v6 MSS + initcwnd + 即时 fq/maxrate + 多核单队列 RPS）
 # ==============================================================================
 configure_runtime_net_rules() {
     mkdir -p "$(dirname "$RUNTIME_SCRIPT")"
@@ -309,7 +311,7 @@ elif [[ -x "$IPT6" ]]; then
     done
 fi
 
-# 3. 设置默认 IPv4 路由自适应 initcwnd / initrwnd（近程 32 / 跨洋 20 / 高并发 16）
+# 3. 设置默认 IPv4 / IPv6 路由自适应 initcwnd / initrwnd（近程 32 / 跨洋 20 / 高并发 16）
 IP_BIN=$(command -v ip 2>/dev/null || echo "/sbin/ip")
 DEF_DEV=""
 if [[ -x "$IP_BIN" ]]; then
@@ -320,10 +322,17 @@ if [[ -x "$IP_BIN" ]]; then
             # shellcheck disable=SC2086
             "$IP_BIN" -4 route change $DEF_ROUTE initcwnd "$INIT_CWND" initrwnd "$INIT_CWND" 2>/dev/null || true
         fi
+        if [[ "${IPV6_ENABLED:-0}" == "1" ]]; then
+            DEF_ROUTE6=$("$IP_BIN" -6 route show default 2>/dev/null | head -n1 | sed -E 's/[[:space:]]+initcwnd[[:space:]]+[0-9]+//g; s/[[:space:]]+initrwnd[[:space:]]+[0-9]+//g; s/[[:space:]]+$//')
+            if [[ -n "$DEF_ROUTE6" ]]; then
+                # shellcheck disable=SC2086
+                "$IP_BIN" -6 route change $DEF_ROUTE6 initcwnd "$INIT_CWND" initrwnd "$INIT_CWND" 2>/dev/null || true
+            fi
+        fi
     fi
 fi
 
-# 4. 可选 fq maxrate 单流防撞墙软封顶（兼容单队列、mq 默认 0: 句柄与已命名 mq 多队列）
+# 4. 强制即时生效 fq 队列 + 可选 maxrate 单流防撞墙软封顶（免重启，兼容单队列与 mq 多队列）
 TC_BIN=$(command -v tc 2>/dev/null || echo "/sbin/tc")
 if [[ -x "$TC_BIN" && -n "$DEF_DEV" ]]; then
     QDISC_OUT=$("$TC_BIN" qdisc show dev "$DEF_DEV" 2>/dev/null || true)
@@ -338,8 +347,11 @@ if [[ -x "$TC_BIN" && -n "$DEF_DEV" ]]; then
         else
             "$TC_BIN" qdisc replace dev "$DEF_DEV" root fq maxrate "${FQ_MAXRATE_MBIT}mbit" 2>/dev/null || true
         fi
-    elif grep -qi 'maxrate' <<<"$QDISC_OUT"; then
+    elif grep -qi 'maxrate' <<<"$QDISC_OUT" || ! grep -qw 'fq' <<<"$QDISC_OUT"; then
         if grep -qE '^qdisc mq ' <<<"$QDISC_OUT"; then
+            if grep -qE '^qdisc mq 0:' <<<"$QDISC_OUT"; then
+                "$TC_BIN" qdisc replace dev "$DEF_DEV" root handle 1: mq 2>/dev/null || true
+            fi
             while read -r cid; do
                 [[ -n "$cid" ]] && "$TC_BIN" qdisc replace dev "$DEF_DEV" parent "$cid" fq 2>/dev/null || true
             done < <("$TC_BIN" class show dev "$DEF_DEV" 2>/dev/null | awk '$1=="class" && $2=="mq" && $3 ~ /^[0-9a-fA-F]+:[0-9a-fA-F]+$/ {print $3}')
@@ -349,7 +361,20 @@ if [[ -x "$TC_BIN" && -n "$DEF_DEV" ]]; then
     fi
 fi
 
-# 5. 开机/网卡重载 DNS 纠偏（防止 DHCP 续租后回弹）
+# 5. 多核单队列网卡自动开启 RPS 软中断负载均衡（防止高码率 Emby 压爆 CPU0）
+if [[ -n "$DEF_DEV" && -d "/sys/class/net/${DEF_DEV}/queues" ]]; then
+    CPU_CORES=$(nproc 2>/dev/null || echo 1)
+    RX_QUEUES=$(find "/sys/class/net/${DEF_DEV}/queues" -maxdepth 1 -type d -name 'rx-*' 2>/dev/null | wc -l)
+    if (( CPU_CORES >= 2 && CPU_CORES <= 32 && RX_QUEUES == 1 )) && [[ -w "/sys/class/net/${DEF_DEV}/queues/rx-0/rps_cpus" ]]; then
+        RPS_MASK=$(printf '%x' $(( (1 << CPU_CORES) - 1 )))
+        echo "$RPS_MASK" > "/sys/class/net/${DEF_DEV}/queues/rx-0/rps_cpus" 2>/dev/null || true
+        if [[ -w "/sys/class/net/${DEF_DEV}/queues/rx-0/rps_flow_cnt" ]]; then
+            echo 4096 > "/sys/class/net/${DEF_DEV}/queues/rx-0/rps_flow_cnt" 2>/dev/null || true
+        fi
+    fi
+fi
+
+# 6. 开机/网卡重载 DNS 纠偏（防止 DHCP 续租后回弹）
 if systemctl is-active --quiet systemd-resolved 2>/dev/null && command -v resolvectl >/dev/null 2>&1; then
     if [[ -n "$DEF_DEV" ]]; then
         CUR_DNS=$(SYSTEMD_COLORS=0 resolvectl status "$DEF_DEV" 2>/dev/null | awk -F': ' '/Current DNS Server/ {print $2; exit}' | tr -d '[:space:]')
@@ -376,7 +401,7 @@ EOF
 
     cat << EOF > "$RUNTIME_SERVICE"
 [Unit]
-Description=Persist vps-init-suite TCP MSS Clamping, initcwnd and fq maxrate Tuning
+Description=Persist vps-init-suite TCP MSS Clamping, initcwnd, fq and RPS Tuning
 After=network-online.target
 Wants=network-online.target
 
@@ -495,6 +520,12 @@ configure_adaptive_network() {
     fi
 
     # 3. 结合物理内存与并发档位计算安全护栏与 tcp_notsent_lowat
+    if (( CONN_TIER == 2 )); then
+        TCP_ADV_WIN_SCALE=1
+    else
+        TCP_ADV_WIN_SCALE=2
+    fi
+
     if (( MEM_TOTAL_MB <= 600 )); then
         TCP_DEF_BUF=16384
         BACKLOG_LIMIT=2048
@@ -667,6 +698,7 @@ net.ipv4.tcp_reordering = 6
 net.ipv4.tcp_mtu_probing = 1
 net.ipv4.tcp_base_mss = 1024
 net.ipv4.tcp_fastopen = 2
+net.ipv4.tcp_adv_win_scale = ${TCP_ADV_WIN_SCALE}
 net.ipv4.tcp_moderate_rcvbuf = 1
 net.ipv4.tcp_window_scaling = 1
 net.ipv4.tcp_sack = 1
@@ -684,27 +716,28 @@ net.ipv4.udp_rmem_min = 16384
 net.ipv4.udp_wmem_min = 16384
 net.ipv4.tcp_notsent_lowat = ${TCP_NOTSENT_LOWAT}
 
-# 高并发连接复用与弱网握手容错 (防第三方 Emby 断流假死与多图裂图)
+# 高并发连接复用与弱网保活 (90s Keepalive 专治 Emby 暂停续播 NAT 假死)
 net.ipv4.tcp_tw_reuse = 1
 net.ipv4.tcp_fin_timeout = 15
 net.ipv4.tcp_retries2 = 10
 net.ipv4.tcp_syn_retries = 3
 net.ipv4.tcp_synack_retries = 3
 net.ipv4.tcp_orphan_retries = 1
-net.ipv4.tcp_keepalive_time = 300
-net.ipv4.tcp_keepalive_intvl = 15
+net.ipv4.tcp_keepalive_time = 90
+net.ipv4.tcp_keepalive_intvl = 10
 net.ipv4.tcp_keepalive_probes = 3
 net.ipv4.ip_local_port_range = 10240 65535
 net.core.netdev_max_backlog = ${BACKLOG_LIMIT}
 net.core.somaxconn = ${BACKLOG_LIMIT}
 net.ipv4.tcp_max_syn_backlog = ${BACKLOG_LIMIT}
+net.core.rps_sock_flow_entries = 32768
 
 # IPv6 防假死策略
 ${disable_ipv6_block}
 ${conntrack_block}
 EOF
 
-    # 4. 文件描述符 (FD) 上限（修正通配符为 *）
+    # 4. 文件描述符 (FD) 上限
     mkdir -p /etc/security/limits.d /etc/systemd/system.conf.d
     cat << EOF > /etc/security/limits.d/99-nofile.conf
 * soft nofile ${NOFILE_LIMIT}
@@ -802,7 +835,7 @@ verify_optimization() {
     echo ""
     echo -e "${BOLD}${CYAN}==================== VPS 调优状态自检报告 (v${SCRIPT_VERSION}) ====================${NC}"
 
-    local cc idle no_metrics frto rmem def_buf tcp_mem_raw tcp_mem_norm udp_def cur_cwnd cur_lowat cur_syn cur_retries2
+    local cc idle no_metrics frto rmem def_buf tcp_mem_raw tcp_mem_norm udp_def cur_cwnd cur_lowat cur_syn cur_retries2 cur_ka
     cc=$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null || echo "unknown")
     idle=$(sysctl -n net.ipv4.tcp_slow_start_after_idle 2>/dev/null || echo "unknown")
     no_metrics=$(sysctl -n net.ipv4.tcp_no_metrics_save 2>/dev/null || echo "unknown")
@@ -815,9 +848,10 @@ verify_optimization() {
     cur_lowat=$(sysctl -n net.ipv4.tcp_notsent_lowat 2>/dev/null || echo "0")
     cur_syn=$(sysctl -n net.ipv4.tcp_syn_retries 2>/dev/null || echo "0")
     cur_retries2=$(sysctl -n net.ipv4.tcp_retries2 2>/dev/null || echo "0")
+    cur_ka=$(sysctl -n net.ipv4.tcp_keepalive_time 2>/dev/null || echo "0")
     cur_cwnd=$(ip -4 route show default 2>/dev/null | grep -oE 'initcwnd[[:space:]]+[0-9]+' | awk '{print $2}' | head -n1 || true)
 
-    local def_dev="" qdisc_out="" fq_active=0 fq_rate_str="无单流限速"
+    local def_dev="" qdisc_out="" fq_active=0 fq_rate_str="无单流限速" rps_info=""
     def_dev=$(ip -4 route show default 2>/dev/null | awk '{print $5; exit}')
     if [[ -n "$def_dev" ]] && command -v tc >/dev/null 2>&1; then
         qdisc_out=$(tc qdisc show dev "$def_dev" 2>/dev/null || true)
@@ -827,6 +861,11 @@ verify_optimization() {
             cur_maxrate=$(grep -oiE 'maxrate[[:space:]]+[^[:space:]]+' <<<"$qdisc_out" | head -n1 | awk '{print $2}')
             [[ -n "$cur_maxrate" ]] && fq_rate_str="软封顶=${cur_maxrate}"
         fi
+    fi
+    if [[ -n "$def_dev" && -r "/sys/class/net/${def_dev}/queues/rx-0/rps_cpus" ]]; then
+        local rps_val
+        rps_val=$(cat "/sys/class/net/${def_dev}/queues/rx-0/rps_cpus" 2>/dev/null | tr -d '0,[:space:]')
+        [[ -n "$rps_val" ]] && rps_info=", RPS=已均衡"
     fi
 
     local rmem_mb="?" def_kb="?" udp_kb="?" lowat_kb="?"
@@ -842,21 +881,21 @@ verify_optimization() {
         if (( ${FQ_MAXRATE_MBIT:-0} > 0 )) && ! grep -qi "maxrate" <<<"$qdisc_out"; then
             echo -e "2. BBR + 主网卡 fq 队列   : ${YELLOW}[WARN] cc=${cc}, fq已生效但 maxrate(${FQ_MAXRATE_MBIT}Mbit) 未挂载，请检查 tc${NC}"
         else
-            echo -e "2. BBR + 主网卡 fq 队列   : ${GREEN}[PASS] cc=${cc}, dev=${def_dev}(fq/${fq_rate_str}), idle=${idle}, frto=${frto}${NC}"
+            echo -e "2. BBR + 主网卡 fq 队列   : ${GREEN}[PASS] cc=${cc}, dev=${def_dev}(fq/${fq_rate_str}${rps_info}), idle=${idle}, frto=${frto}${NC}"
         fi
     elif [[ "$cc" == "bbr" && "$idle" == "0" && "$no_metrics" == "1" && "$fq_active" -eq 0 ]]; then
-        echo -e "2. BBR + 主网卡 fq 队列   : ${YELLOW}[WARN] BBR已开，但主网卡(${def_dev:-未知})尚未切为 fq 队列，请执行一次 reboot 使 pacing 彻底生效！${NC}"
+        echo -e "2. BBR + 主网卡 fq 队列   : ${YELLOW}[WARN] BBR已开，但主网卡(${def_dev:-未知})尚未切为 fq 队列，请检查 tc 或重启生效！${NC}"
     else
         echo -e "2. BBR + 主网卡 fq 队列   : ${RED}[FAIL] cc=${cc}, idle=${idle}, no_metrics=${no_metrics}, fq=${fq_active}${NC}"
     fi
 
-    if [[ "$rmem" == "$TCP_MAX_BUF" && "$def_buf" == "$TCP_DEF_BUF" && "$tcp_mem_norm" == "$TCP_MEM_PAGES" && "$cur_lowat" == "$TCP_NOTSENT_LOWAT" && "$cur_syn" == "3" && "$cur_retries2" == "10" ]]; then
-        echo -e "3. TCP 窗口与弱网容错     : ${GREEN}[PASS] TCP上限=${rmem_mb}MB, 初始=${def_kb}KB, notsent=${lowat_kb}KB, retries2=${cur_retries2}, SYN=${cur_syn}, UDP=${udp_kb}KB${NC}"
+    if [[ "$rmem" == "$TCP_MAX_BUF" && "$def_buf" == "$TCP_DEF_BUF" && "$tcp_mem_norm" == "$TCP_MEM_PAGES" && "$cur_lowat" == "$TCP_NOTSENT_LOWAT" && "$cur_syn" == "3" && "$cur_retries2" == "10" && "$cur_ka" == "90" ]]; then
+        echo -e "3. TCP 窗口与弱网保活     : ${GREEN}[PASS] 上限=${rmem_mb}MB, 初始=${def_kb}KB, notsent=${lowat_kb}KB, ka=${cur_ka}s, retries2=${cur_retries2}, UDP=${udp_kb}KB${NC}"
         echo -e "   • 内核 tcp_mem 全局硬顶  : ${tcp_mem_norm} 页"
     else
-        echo -e "3. TCP 窗口与弱网容错     : ${RED}[FAIL] 参数不匹配（可能被其他 /etc/sysctl.d/*.conf 覆盖）${NC}"
-        echo -e "   • 实际值: rmem=${rmem_mb}MB, 初始=${def_kb}KB, notsent=${lowat_kb}KB, retries2=${cur_retries2}, SYN=${cur_syn}, tcp_mem=[${tcp_mem_norm}]"
-        echo -e "   • 预期值: rmem=$((TCP_MAX_BUF/1048576))MB, 初始=$((TCP_DEF_BUF/1024))KB, notsent=$((TCP_NOTSENT_LOWAT/1024))KB, retries2=10, SYN=3, tcp_mem=[${TCP_MEM_PAGES}]"
+        echo -e "3. TCP 窗口与弱网保活     : ${RED}[FAIL] 参数不匹配（可能被其他 /etc/sysctl.d/*.conf 覆盖）${NC}"
+        echo -e "   • 实际值: rmem=${rmem_mb}MB, 初始=${def_kb}KB, notsent=${lowat_kb}KB, ka=${cur_ka}s, retries2=${cur_retries2}, SYN=${cur_syn}, tcp_mem=[${tcp_mem_norm}]"
+        echo -e "   • 预期值: rmem=$((TCP_MAX_BUF/1048576))MB, 初始=$((TCP_DEF_BUF/1024))KB, notsent=$((TCP_NOTSENT_LOWAT/1024))KB, ka=90s, retries2=10, SYN=3, tcp_mem=[${TCP_MEM_PAGES}]"
     fi
 
     local net_ok=0
