@@ -2,6 +2,13 @@
 
 All notable changes to this project will be documented in this file.
 
+## [v1.19.9] - 2026-12-04
+
+### 新增与优化
+- **重构 `--xui-policy`（`xui_policy_manager`）**：按物理内存与 CPU 核数自动划分三档（`<=1500MB` 轻量档、`1501–3500MB` 主力档、`>3500MB` 大内存档），并支持 `social`（`auto` 默认）与 `stream`（单人 4K Emby 串流）双模式及 `[menu|auto|social|stream|show|restore]` 全子命令直调。
+- **在线备份与统计字段完整保留**：写入 `policy.levels.0` 前使用 SQLite `.backup()` 在线备份（兼容 WAL）并进行完整性/JSON 双重校验，完整保留原有 `statsUserUplink` / `statsUserDownlink` / `statsUserOnline`；重启失败自动停止 `x-ui`、恢复备份并清理 `-wal`/`-shm` 后拉起。
+- **`GOMEMLIMIT` 内存对齐与 `--check` 联动检查**：`601–1500MB` 1G 档对齐为 `480MiB`（极速档）/ `450MiB`（高并发档），`1501–3500MB` 保持 `1024MiB`；`--check` 输出新增硬件档位、`GOMEMLIMIT` 与 `policy.levels.0` 展示，并在 `MemTotal <= 3500MB` 且 `bufferSize >= 1024` 时输出高亮 GC 卡顿警告。
+
 ## [v1.19.8] - 2026-12-03
 
 ### 新增与优化

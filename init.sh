@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
 # ==============================================================================
-# 项目名称: vps-init-suite (init.sh) - 纯净无防火墙稳定满速版 (v1.19.8)
+# 项目名称: vps-init-suite (init.sh) - 纯净无防火墙稳定满速版 (v1.19.9)
 # 适用系统: Debian 12/13, Ubuntu 22.04/24.04, RHEL/AlmaLinux/Rocky 8/9
 # 项目地址: https://github.com/jaycen-0502/vps-init-suite
 # ==============================================================================
 
 set -u
 
-readonly SCRIPT_VERSION="1.19.8"
+readonly SCRIPT_VERSION="1.19.9"
 readonly SYSCTL_TARGET="/etc/sysctl.d/99-zzz-vps-init.conf"
 readonly STATE_FILE="/etc/default/vps-init-opt"
 readonly RUNTIME_SCRIPT="/usr/local/sbin/vps-init-runtime.sh"
@@ -98,7 +98,7 @@ TCP_ADV_WIN_SCALE=2
 BACKLOG_LIMIT=4096
 CONNTRACK_MAX=65536
 NOFILE_LIMIT=65535
-XUI_GOMEMLIMIT="320MiB"
+XUI_GOMEMLIMIT="480MiB"
 XUI_GOGC="75"
 XUI_OOM_SCORE="-300"
 JOURNAL_DISK_MAX="30M"
@@ -569,14 +569,14 @@ configure_adaptive_network() {
             elif (( RTT_MS < 100 && TCP_MAX_BUF > 2097152 )); then
                 TCP_MAX_BUF=2097152
             fi
-            XUI_GOMEMLIMIT="350MiB"
+            XUI_GOMEMLIMIT="450MiB"
             TCP_MEM_PAGES="16384 32768 65536"
             TCP_NOTSENT_LOWAT=16384
             PROFILE_DESC="1G-高并发稳态档"
         else
             TCP_DEF_BUF=32768
             (( TCP_MAX_BUF > 12582912 )) && TCP_MAX_BUF=12582912
-            XUI_GOMEMLIMIT="320MiB"
+            XUI_GOMEMLIMIT="480MiB"
             TCP_MEM_PAGES="20480 40960 71680"
             TCP_NOTSENT_LOWAT=32768
             PROFILE_DESC="1G-均衡极速档"
@@ -589,7 +589,7 @@ configure_adaptive_network() {
         XUI_OOM_SCORE="-900"
         JOURNAL_DISK_MAX="100M"
         JOURNAL_MEM_MAX="30M"
-        if (( MEM_TOTAL_MB <= 3000 )); then
+        if (( MEM_TOTAL_MB <= 3500 )); then
             XUI_GOMEMLIMIT="1024MiB"
         else
             XUI_GOMEMLIMIT="2048MiB"
@@ -888,7 +888,19 @@ verify_optimization() {
     [[ "$udp_def" =~ ^[0-9]+$ ]] && udp_kb=$((udp_def / 1024))
     [[ "$cur_lowat" =~ ^[0-9]+$ ]] && lowat_kb=$((cur_lowat / 1024))
 
-    echo -e "1. 调优策略与并发模式     : ${GREEN}[INFO] ${PROFILE_DESC}${NC}"
+    local mem_mb cpu_cores arch hw_tier
+    mem_mb=$(awk '/^MemTotal:/ {printf "%d", $2/1024}' /proc/meminfo 2>/dev/null || echo 1024)
+    cpu_cores=$(nproc 2>/dev/null || echo 1)
+    arch=$(uname -m 2>/dev/null || echo "unknown")
+    if (( mem_mb <= 1500 )); then
+        hw_tier="轻量档 (<=1.5G / 1C1G)"
+    elif (( mem_mb <= 3500 )); then
+        hw_tier="主力档 (2G)"
+    else
+        hw_tier="大内存档 (4G+)"
+    fi
+
+    echo -e "1. 硬件规格与调优模式     : ${GREEN}[INFO] ${PROFILE_DESC} | ${cpu_cores}C / ${mem_mb}MB / ${arch} -> ${hw_tier}${NC}"
     echo -e "   • 带宽与 RTT 设置        : ${BW_MBPS} Mbps / ${RTT_MS} ms (并发档位: ${CONN_TIER} | fq策略: ${FQ_MAXRATE_ARG:-off})"
 
     if [[ "$cc" == "bbr" && "$idle" == "0" && "$no_metrics" == "1" && "$fq_active" -eq 1 ]]; then
@@ -1014,8 +1026,9 @@ verify_optimization() {
         echo -e "5. TCP MSS 隧道防分片     : ${RED}[FAIL] IPv4=${mss4_ok}, IPv6双栈=${mss6_ok}${NC}"
     fi
 
-    local swap_total xui_oom xui_nofile xui_env xui_gomem="未设置"
+    local swap_total xui_oom xui_nofile xui_env xui_gomem="未设置" xui_db=""
     swap_total=$(free -h 2>/dev/null | awk '/^Swap:/ {print $2}')
+    xui_db=$(find_xui_db 2>/dev/null || true)
     if systemctl list-unit-files x-ui.service >/dev/null 2>&1 || [[ -f /etc/systemd/system/x-ui.service ]]; then
         xui_oom=$(systemctl show x-ui.service -p OOMScoreAdjust --value 2>/dev/null || echo "N/A")
         xui_nofile=$(systemctl show x-ui.service -p LimitNOFILE --value 2>/dev/null || echo "N/A")
@@ -1029,6 +1042,42 @@ verify_optimization() {
         fi
     else
         echo -e "6. Swap & x-ui 防爆保护   : ${GREEN}[PASS] Swap=${swap_total:-0B} (未安装 x-ui，防爆配置已预置)${NC}"
+    fi
+
+    if [[ -n "$xui_db" ]]; then
+        if command -v python3 >/dev/null 2>&1; then
+            local pol_line pol_buf=""
+            pol_line=$(python3 - "$xui_db" <<'PY' 2>/dev/null || true
+import json, sqlite3, sys
+db = sys.argv[1]
+conn = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
+row = conn.execute("SELECT value FROM settings WHERE key='xrayTemplateConfig'").fetchone()
+conn.close()
+if not row or not row[0]:
+    sys.exit(0)
+cfg = json.loads(row[0])
+lvl0 = cfg.get("policy", {}).get("levels", {}).get("0", {})
+hs = lvl0.get("handshake", "默认")
+ci = lvl0.get("connIdle", "默认")
+up = lvl0.get("uplinkOnly", "默认")
+dn = lvl0.get("downlinkOnly", "默认")
+bs = lvl0.get("bufferSize", "默认")
+print(f"handshake={hs}, connIdle={ci}, uplinkOnly={up}, downlinkOnly={dn}, bufferSize={bs}|{bs}")
+PY
+)
+            if [[ -n "$pol_line" ]]; then
+                local pol_summary="${pol_line%|*}"
+                pol_buf="${pol_line##*|}"
+                echo -e "   • Xray policy.levels.0   : ${pol_summary}"
+                if [[ "$pol_buf" =~ ^[0-9]+$ ]] && (( mem_mb <= 3500 && pol_buf >= 1024 )); then
+                    echo -e "   ${YELLOW}${BOLD}[WARN] 高并发 GC 卡顿预警: 当前内存 ${mem_mb}MB (<=3500MB) 且 Xray bufferSize=${pol_buf}KB (>=1024KB)！建议执行 --xui-policy auto 或 stream 降至安全值${NC}"
+                fi
+            else
+                echo -e "   • Xray policy.levels.0   : 未在 ${xui_db} 读取到 xrayTemplateConfig"
+            fi
+        else
+            echo -e "   • Xray policy.levels.0   : 检测到 ${xui_db}（缺少 python3，运行 --xui-policy 可自动安装并查看）"
+        fi
     fi
 
     if systemctl is-active --quiet chrony 2>/dev/null || systemctl is-active --quiet chronyd 2>/dev/null; then
@@ -1053,7 +1102,8 @@ install_3xui() {
 }
 
 # ==============================================================================
-# 核心模块 4: 3x-ui Xray 连接策略安全调优（带自动校验备份与失败自动回滚）
+# 核心模块 4: 3x-ui Xray policy.levels.0 自适应调优模块 (兼容 1C1G / 2C2G / 4G+ 与 ARM64)
+# 用法: xui_policy_manager [menu|auto|social|stream|show|restore]
 # ==============================================================================
 find_xui_db() {
     local candidate
@@ -1066,197 +1116,235 @@ find_xui_db() {
     return 1
 }
 
-xui_policy_show() {
-    local db_path="$1"
-    python3 - "$db_path" <<'PY'
+xui_policy_manager() {
+    local ACTION="${1:-menu}"
+    local DB_PATH=""
+    local BACKUP_DIR="/etc/x-ui/backups"
+
+    if ! DB_PATH=$(find_xui_db); then
+        log_err "未找到 3x-ui 数据库（/etc/x-ui/x-ui.db 或 /usr/local/x-ui/x-ui.db）"
+        return 1
+    fi
+    if ! ensure_python3; then
+        log_err "缺少 python3，请先执行 apt-get install -y python3 或 dnf install -y python3"
+        return 1
+    fi
+
+    local MEM_MB CPU_CORES ARCH TIER_NAME
+    MEM_MB=$(awk '/^MemTotal:/ {printf "%d", $2/1024}' /proc/meminfo 2>/dev/null || echo 1024)
+    CPU_CORES=$(nproc 2>/dev/null || echo 1)
+    ARCH=$(uname -m 2>/dev/null || echo "unknown")
+
+    if (( MEM_MB <= 1500 )); then
+        TIER_NAME="轻量档 (<=1.5G / 1C1G)"
+    elif (( MEM_MB <= 3500 )); then
+        TIER_NAME="主力档 (2G)"
+    else
+        TIER_NAME="大内存档 (4G+)"
+    fi
+
+    local HANDSHAKE=8 UPLINK_ONLY=2 DOWNLINK_ONLY=8 CONN_IDLE=1200 BUFFER_SIZE=128
+
+    _calc_profile() {
+        local MODE="$1" # social | stream
+        HANDSHAKE=8
+        UPLINK_ONLY=2
+
+        if (( MEM_MB <= 1500 )); then
+            DOWNLINK_ONLY=8
+            if [[ "$MODE" == "stream" ]]; then
+                CONN_IDLE=600
+                BUFFER_SIZE=256
+            else
+                CONN_IDLE=1200
+                BUFFER_SIZE=128
+            fi
+        elif (( MEM_MB <= 3500 )); then
+            DOWNLINK_ONLY=10
+            if [[ "$MODE" == "stream" ]]; then
+                CONN_IDLE=600
+                BUFFER_SIZE=$(( CPU_CORES <= 1 ? 256 : 512 ))
+            else
+                CONN_IDLE=1800
+                BUFFER_SIZE=256
+            fi
+        else
+            DOWNLINK_ONLY=10
+            if [[ "$MODE" == "stream" ]]; then
+                CONN_IDLE=600
+                BUFFER_SIZE=$(( CPU_CORES <= 1 ? 512 : 1024 ))
+            else
+                CONN_IDLE=1800
+                BUFFER_SIZE=512
+            fi
+        fi
+    }
+
+    _show_current_policy() {
+        echo "=========================================="
+        echo " 硬件探测: ${CPU_CORES}C / ${MEM_MB}MB / ${ARCH} -> ${TIER_NAME}"
+        local GO_LIMIT
+        GO_LIMIT=$(systemctl show -p Environment x-ui 2>/dev/null | grep -oE 'GOMEMLIMIT=[^ ]+' || echo "未显式设置")
+        echo " 运行限制: ${GO_LIMIT:-未显式设置}"
+        echo "------------------------------------------"
+        python3 - "$DB_PATH" "$MEM_MB" <<'PY'
 import json, sqlite3, sys
-db = sys.argv[1]
-conn = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
+db_path, mem_mb = sys.argv[1], int(sys.argv[2])
+conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
 row = conn.execute("SELECT value FROM settings WHERE key='xrayTemplateConfig'").fetchone()
 conn.close()
 if not row or not row[0]:
-    print("未在数据库中找到 xrayTemplateConfig 配置。")
+    print("未读取到 xrayTemplateConfig")
     sys.exit(0)
 cfg = json.loads(row[0])
 lvl0 = cfg.get("policy", {}).get("levels", {}).get("0", {})
+print("当前 policy.levels.0:")
 print(json.dumps(lvl0, indent=2, ensure_ascii=False))
+buf = lvl0.get("bufferSize")
+if isinstance(buf, int) and mem_mb <= 3500 and buf >= 1024:
+    print(f"\n[WARN] 当前内存 {mem_mb}MB <= 3500MB 但 bufferSize={buf}KB >= 1024KB，高并发下易触发 GC 卡顿！")
 PY
-}
+        echo "=========================================="
+    }
 
-xui_policy_backup_db() {
-    local src_db="$1" dst_db="$2"
-    python3 - "$src_db" "$dst_db" <<'PY'
-import sqlite3, sys
-src = sqlite3.connect(sys.argv[1])
-dst = sqlite3.connect(sys.argv[2])
+    _apply_policy() {
+        local MODE="$1"
+        _calc_profile "$MODE"
+        mkdir -p "$BACKUP_DIR"
+        chmod 0700 "$BACKUP_DIR" 2>/dev/null || true
+        local BAK_FILE="${BACKUP_DIR}/x-ui.db.policy.$(date +%Y%m%d_%H%M%S).bak"
+
+        log_info "匹配方案 [${TIER_NAME} / ${MODE}]:"
+        echo "       handshake=${HANDSHAKE}, connIdle=${CONN_IDLE}, uplinkOnly=${UPLINK_ONLY}, downlinkOnly=${DOWNLINK_ONLY}, bufferSize=${BUFFER_SIZE}KB"
+
+        if ! python3 - "$DB_PATH" "$BAK_FILE" "$HANDSHAKE" "$CONN_IDLE" "$UPLINK_ONLY" "$DOWNLINK_ONLY" "$BUFFER_SIZE" <<'PY'
+import json, os, sqlite3, sys
+
+db_path, bak_path = sys.argv[1], sys.argv[2]
+handshake, conn_idle, uplink_only, downlink_only, buf_size = map(int, sys.argv[3:8])
+
+# 1. 使用 SQLite 在线备份 API（WAL 模式安全）并校验备份完整性
+src = sqlite3.connect(db_path, timeout=30)
+dst = sqlite3.connect(bak_path)
 with dst:
     src.backup(dst)
 chk = dst.execute("PRAGMA integrity_check").fetchone()
 dst.close()
-src.close()
 if not chk or str(chk[0]).lower() != "ok":
-    sys.exit(1)
-PY
-}
+    src.close()
+    raise SystemExit("备份数据库 integrity_check 失败")
+try:
+    os.chmod(bak_path, 0o600)
+except OSError:
+    pass
 
-xui_policy_apply_preset() {
-    local db_path="$1" handshake="$2" conn_idle="$3" uplink="$4" downlink="$5" buf_size="$6"
-    local was_active=0 backup_file
+# 2. 读取并更新 policy.levels.0（保留原有 statsUserUplink / statsUserDownlink / statsUserOnline 字段）
+cur = src.cursor()
+cur.execute("BEGIN IMMEDIATE")
+try:
+    row = cur.execute("SELECT value FROM settings WHERE key='xrayTemplateConfig'").fetchone()
+    if not row or not row[0]:
+        raise SystemExit("数据库中不存在 xrayTemplateConfig")
 
-    mkdir -p "$XUI_POLICY_BACKUP_DIR"
-    chmod 0700 "$XUI_POLICY_BACKUP_DIR"
-    backup_file="${XUI_POLICY_BACKUP_DIR}/x-ui-$(date +%Y%m%d-%H%M%S).db"
-
-    if systemctl is-active --quiet x-ui 2>/dev/null; then
-        was_active=1
-        log_info "正在暂停 x-ui.service 以安全备份并写入数据库..."
-        systemctl stop x-ui 2>/dev/null || true
-    fi
-
-    if ! xui_policy_backup_db "$db_path" "$backup_file"; then
-        log_err "数据库备份或完整性校验失败，已终止修改！"
-        (( was_active )) && systemctl start x-ui 2>/dev/null || true
-        return 1
-    fi
-    log_ok "已创建并校验数据库备份: ${backup_file}"
-
-    if ! python3 - "$db_path" "$handshake" "$conn_idle" "$uplink" "$downlink" "$buf_size" <<'PY'
-import json, sqlite3, sys
-db = sys.argv[1]
-handshake, conn_idle, uplink, downlink, buf_size = map(int, sys.argv[2:7])
-conn = sqlite3.connect(db)
-cur = conn.cursor()
-row = cur.execute("SELECT value FROM settings WHERE key='xrayTemplateConfig'").fetchone()
-if not row or not row[0]:
-    conn.close()
-    sys.exit(2)
-cfg = json.loads(row[0])
-lvl0 = cfg.setdefault("policy", {}).setdefault("levels", {}).setdefault("0", {})
-lvl0["handshake"] = handshake
-lvl0["connIdle"] = conn_idle
-lvl0["uplinkOnly"] = uplink
-lvl0["downlinkOnly"] = downlink
-if buf_size > 0:
+    cfg = json.loads(row[0])
+    lvl0 = cfg.setdefault("policy", {}).setdefault("levels", {}).setdefault("0", {})
+    lvl0["handshake"] = handshake
+    lvl0["connIdle"] = conn_idle
+    lvl0["uplinkOnly"] = uplink_only
+    lvl0["downlinkOnly"] = downlink_only
     lvl0["bufferSize"] = buf_size
-new_val = json.dumps(cfg, indent=2, ensure_ascii=False)
-cur.execute("UPDATE settings SET value=? WHERE key='xrayTemplateConfig'", (new_val,))
-conn.commit()
-conn.close()
-PY
-    then
-        log_err "写入 Xray Policy 失败，正在自动回滚至备份..."
-        xui_policy_backup_db "$backup_file" "$db_path" 2>/dev/null || cp -a "$backup_file" "$db_path"
-        (( was_active )) && systemctl start x-ui 2>/dev/null || true
-        return 1
-    fi
+    lvl0.setdefault("statsUserUplink", True)
+    lvl0.setdefault("statsUserDownlink", True)
 
-    if (( was_active )); then
-        if systemctl start x-ui 2>/dev/null && sleep 2 && systemctl is-active --quiet x-ui 2>/dev/null; then
-            log_ok "3x-ui Xray 连接策略已更新并重启生效！"
-        else
-            log_err "修改后 x-ui 启动异常，正在自动回滚数据库并恢复服务..."
+    new_json = json.dumps(cfg, indent=2, ensure_ascii=False)
+    json.loads(new_json)  # 写入前二次 JSON 校验
+
+    cur.execute("UPDATE settings SET value=? WHERE key='xrayTemplateConfig'", (new_json,))
+    src.commit()
+except Exception:
+    src.rollback()
+    raise
+finally:
+    src.close()
+
+print(f"[OK]   已备份至: {bak_path}")
+PY
+        then
+            log_err "写入 policy 失败，正在自动停止服务、还原备份并清理 -wal/-shm..."
             systemctl stop x-ui 2>/dev/null || true
-            xui_policy_backup_db "$backup_file" "$db_path" 2>/dev/null || cp -a "$backup_file" "$db_path"
+            if [[ -f "$BAK_FILE" ]]; then
+                cp -f "$BAK_FILE" "$DB_PATH"
+                rm -f "${DB_PATH}-wal" "${DB_PATH}-shm"
+            fi
             systemctl start x-ui 2>/dev/null || true
             return 1
         fi
-    else
-        log_ok "3x-ui Xray 连接策略已写入（x-ui 当前未运行，下次启动时生效）。"
-    fi
 
-    echo "当前 policy.levels.0 配置："
-    xui_policy_show "$db_path"
-}
+        systemctl restart x-ui 2>/dev/null || true
+        sleep 2
+        if systemctl is-active --quiet x-ui 2>/dev/null; then
+            log_ok "x-ui 重启成功，新 policy.levels.0 已持久化生效。"
+            _show_current_policy
+        else
+            log_err "x-ui 启动异常，正在自动停止服务、还原备份并清理 -wal/-shm 后拉起..."
+            systemctl stop x-ui 2>/dev/null || true
+            cp -f "$BAK_FILE" "$DB_PATH"
+            rm -f "${DB_PATH}-wal" "${DB_PATH}-shm"
+            systemctl start x-ui 2>/dev/null || true
+            return 1
+        fi
+    }
 
-xui_policy_restore_latest() {
-    local db_path="$1" latest_backup was_active=0
-    latest_backup=$(find "$XUI_POLICY_BACKUP_DIR" -maxdepth 1 -type f -name 'x-ui-*.db' 2>/dev/null | sort -r | head -n1 || true)
-    if [[ -z "$latest_backup" ]]; then
-        log_warn "未在 ${XUI_POLICY_BACKUP_DIR} 找到历史备份文件。"
-        return 1
-    fi
-
-    local confirm=""
-    log_warn "即将从备份恢复 3x-ui 数据库: ${latest_backup}"
-    prompt_read "确认恢复吗？[y/N]: " confirm
-    [[ "$confirm" =~ ^[yY]$ ]] || { log_info "已取消恢复。"; return 0; }
-
-    if systemctl is-active --quiet x-ui 2>/dev/null; then
-        was_active=1
+    _restore_latest_backup() {
+        local LATEST_BAK=""
+        LATEST_BAK=$(ls -1t "${BACKUP_DIR}"/x-ui.db.policy.*.bak 2>/dev/null | head -n 1 || true)
+        if [[ -z "$LATEST_BAK" && -d "$XUI_POLICY_BACKUP_DIR" ]]; then
+            LATEST_BAK=$(ls -1t "${XUI_POLICY_BACKUP_DIR}"/x-ui-*.db 2>/dev/null | head -n 1 || true)
+        fi
+        if [[ -z "$LATEST_BAK" ]]; then
+            log_warn "未找到 policy 自动备份文件 ($BACKUP_DIR)"
+            return 1
+        fi
+        log_info "正在从最近备份还原: $LATEST_BAK"
         systemctl stop x-ui 2>/dev/null || true
-    fi
+        cp -f "$LATEST_BAK" "$DB_PATH"
+        rm -f "${DB_PATH}-wal" "${DB_PATH}-shm"
+        systemctl start x-ui 2>/dev/null || true
+        sleep 2
+        if systemctl is-active --quiet x-ui 2>/dev/null; then
+            log_ok "数据库已还原且 x-ui 运行正常。"
+            _show_current_policy
+        else
+            log_err "还原后 x-ui 启动失败，请检查 journalctl -u x-ui -n 30"
+            return 1
+        fi
+    }
 
-    if xui_policy_backup_db "$latest_backup" "$db_path"; then
-        (( was_active )) && systemctl start x-ui 2>/dev/null || true
-        log_ok "已成功恢复数据库备份: ${latest_backup}"
-    else
-        log_err "恢复数据库备份失败，请手动检查 ${latest_backup}。"
-        (( was_active )) && systemctl start x-ui 2>/dev/null || true
-        return 1
-    fi
-}
-
-tune_xui_policy_menu() {
-    local db_path=""
-    if ! db_path=$(find_xui_db); then
-        log_warn "未检测到 3x-ui 数据库（/etc/x-ui/x-ui.db 或 /usr/local/x-ui/x-ui.db），跳过操作。"
-        return 0
-    fi
-    if ! ensure_python3; then
-        log_err "缺少 python3，无法安全编辑 3x-ui SQLite 数据库。"
-        return 1
-    fi
-
-    local mem_mb rec_buf=0 buf_label="保持默认(1G防OOM)"
-    mem_mb=$(awk '/^MemTotal:/ {print int($2/1024)}' /proc/meminfo 2>/dev/null || echo 1024)
-    if (( mem_mb >= 1800 )); then
-        rec_buf=1024
-        buf_label="1024 KB (大内存4K加速)"
-    fi
-
-    while true; do
-        echo ""
-        echo -e "${CYAN}${BOLD}---------- 3x-ui Xray 连接策略安全调优 ----------${NC}"
-        echo "  数据库路径: ${db_path} | 本机内存: ${mem_mb} MB"
-        echo -e "  ${GREEN}1.${NC} 应用 Emby + 日常上网稳态策略 ${YELLOW}[推荐]${NC}"
-        echo "     (handshake=8, connIdle=600, uplinkOnly=2, downlinkOnly=10, bufferSize=${buf_label})"
-        echo -e "  ${GREEN}2.${NC} 查看当前 Xray policy.levels.0（只读）"
-        echo -e "  ${GREEN}3.${NC} 恢复最近一次自动备份"
-        echo -e "  ${RED}0.${NC} 返回主菜单"
-        echo "-------------------------------------------------"
-
-        local sub_choice=""
-        prompt_read "请选择 [0-3]: " sub_choice
-        case "$sub_choice" in
-            1)
-                echo ""
-                echo "修改前的 policy.levels.0："
-                xui_policy_show "$db_path"
-                local confirm=""
-                log_warn "即将备份数据库、更新上述 Policy 并平滑重启 x-ui（现有代理连接会短暂重连）。"
-                prompt_read "确认继续吗？[y/N]: " confirm
-                if [[ "$confirm" =~ ^[yY]$ ]]; then
-                    xui_policy_apply_preset "$db_path" 8 600 2 10 "$rec_buf"
-                else
-                    log_info "已取消修改。"
-                fi
-                ;;
-            2)
-                echo ""
-                echo "当前 policy.levels.0："
-                xui_policy_show "$db_path"
-                ;;
-            3)
-                xui_policy_restore_latest "$db_path"
-                ;;
-            0)
-                return 0
-                ;;
-            *)
-                log_warn "无效输入，请输入 0 到 3。"
-                ;;
-        esac
-    done
+    case "$ACTION" in
+        auto|social) _apply_policy "social" ;;
+        stream)      _apply_policy "stream" ;;
+        show)        _show_current_policy ;;
+        restore)     _restore_latest_backup ;;
+        menu|*)
+            _show_current_policy
+            echo -e "  ${GREEN}1.${NC} 自动匹配 - 多客户 / 社交稳态档 ${YELLOW}[推荐，适配 Kakao / 1C1G / 2G]${NC}"
+            echo -e "  ${GREEN}2.${NC} 自动匹配 - 单人 4K Emby 串流档"
+            echo -e "  ${GREEN}3.${NC} 仅查看当前配置"
+            echo -e "  ${GREEN}4.${NC} 恢复最近一次自动备份"
+            echo -e "  ${RED}0.${NC} 返回 / 退出"
+            echo "-------------------------------------------------"
+            local CHOICE=""
+            prompt_read "请选择 [0-4, 默认 1]: " CHOICE
+            case "${CHOICE:-1}" in
+                1) _apply_policy "social" ;;
+                2) _apply_policy "stream" ;;
+                3) _show_current_policy ;;
+                4) _restore_latest_backup ;;
+                0) return 0 ;;
+                *) log_warn "无效输入" ;;
+            esac
+            ;;
+    esac
 }
 
 # ==============================================================================
@@ -1297,7 +1385,7 @@ show_menu() {
                 prompt_read "按回车键返回主菜单..." _
                 ;;
             4)
-                tune_xui_policy_menu
+                xui_policy_manager menu
                 prompt_read "按回车键返回主菜单..." _
                 ;;
             0)
@@ -1321,7 +1409,7 @@ if [[ "${1:-}" == "--auto" ]] || [[ "${1:-}" == "-y" ]]; then
     verify_optimization
     exit 0
 elif [[ "${1:-}" == "--xui-policy" ]]; then
-    tune_xui_policy_menu
+    xui_policy_manager "${2:-menu}"
     exit 0
 elif [[ "${1:-}" == "--check" ]]; then
     verify_optimization

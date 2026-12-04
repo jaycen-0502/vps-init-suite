@@ -1,14 +1,14 @@
 # vps-init-suite
 
-> **纯净无防火墙 · 稳定满速版 Linux VPS 网络调优套件（v1.19.8）**  
-> 专为代理节点（3x-ui / Xray / sing-box）与跨境高吞吐低抖动场景设计，**不启用任何防火墙拦截（端口全通）**，按「带宽 + 延迟 + 并发规模 + 物理内存 + 防撞墙软封顶」多维自适应计算内核参数，并内置严格 7 项自检与 `3x-ui` 策略安全调优。
+> **纯净无防火墙 · 稳定满速版 Linux VPS 网络调优套件（v1.19.9）**  
+> 专为代理节点（3x-ui / Xray / sing-box）与跨境高吞吐低抖动场景设计，**不启用任何防火墙拦截（端口全通）**，按「带宽 + 延迟 + 并发规模 + 物理内存 + 防撞墙软封顶」多维自适应计算内核参数，并内置严格 7 项自检与 `3x-ui` 策略自适应调优。
 
 * **适用系统**：Debian 12 / 13、Ubuntu 22.04 / 24.04、RHEL / AlmaLinux / Rocky 8 / 9
 * **适用机型**：512MB / 1C1G 小内存机至大内存高带宽机器，兼容单队列与多核 `mq` 多队列网卡
 
 ---
 
-## ✨ 核心特性（v1.19.8）
+## ✨ 核心特性（v1.19.9）
 
 1. **2.5× BDP 精细窗口算法**：抵消内核元数据开销，新增 **12MB / 24MB** 过渡档；极速档自动启用 `tcp_adv_win_scale=2`（释放 75% 缓冲为可用通告窗口，1C1G 封顶 12MB 仍享 9MB 真实窗口），高并发档保持 `1` 防 OOM。
 2. **免重启即时 `fq` + 智能防撞墙单流软封顶（`fq maxrate`）**：针对 200M / 250M / 500M 等中小端口跨洋机房硬限速墙，`smart` 模式自动按 90% 施加单流软封顶压低重传；1G / 近程不限速机器也会立即将 `fq_codel`/`pfifo_fast` 无损切为 `fq`（兼容单队列与多核 `mq` 网卡），无需重启直接生效。
@@ -63,10 +63,11 @@ bash <(curl -fsSL "https://raw.githubusercontent.com/jaycen-0502/vps-init-suite/
 # 示例 5: 一键默认无人值守（无 curl 自动安装，等同 500 160 1 smart）
 (command -v curl >/dev/null 2>&1 || (apt-get update -qq && apt-get install -y curl) || dnf install -y curl || yum install -y curl) && bash <(curl -fsSL "https://raw.githubusercontent.com/jaycen-0502/vps-init-suite/main/init.sh?t=$(date +%s)") --auto
 
-# 示例 6: 安全调优 3x-ui Xray 连接策略（Emby 稳态 + 自动数据库备份与失败回滚）
+# 示例 6: 交互/子命令自适应调优 3x-ui Xray 连接策略 ([menu|auto|social|stream|show|restore])
 bash <(curl -fsSL "https://raw.githubusercontent.com/jaycen-0502/vps-init-suite/main/init.sh?t=$(date +%s)") --xui-policy
+bash <(curl -fsSL "https://raw.githubusercontent.com/jaycen-0502/vps-init-suite/main/init.sh?t=$(date +%s)") --xui-policy stream   # 单人 4K Emby 串流档
 
-# 示例 7: 仅运行 7 项系统调优状态严格自检（只读校验，不改动当前配置）
+# 示例 7: 仅运行 7 项系统调优状态严格自检（含硬件档位、GOMEMLIMIT、policy.levels.0 与高并发 GC 预警）
 bash <(curl -fsSL "https://raw.githubusercontent.com/jaycen-0502/vps-init-suite/main/init.sh?t=$(date +%s)") --check
 ```
 
@@ -143,6 +144,11 @@ tc -s qdisc show dev "$DEV"
 ---
 
 ## 📝 更新日志
+
+### v1.19.9
+* **重构 `--xui-policy` 为三档六模式自适应调优**：新增 `--xui-policy [menu|auto|social|stream|show|restore]` 子命令支持，按物理内存与 CPU 核数自动分为**轻量档（<=1500MB）**、**主力档（1501–3500MB）**与**大内存档（>3500MB）**，并细分**多客户/社交稳态档 (`social`/`auto`)** 与 **单人 4K 串流档 (`stream`)**（单核下 `stream` 自动收紧 `bufferSize` 防爆）。
+* **SQLite WAL 安全备份与自愈回滚**：采用 `sqlite3.backup()` 在线备份与二次 JSON 校验，写入 `policy.levels.0` 时保留原有 `statsUserUplink` / `statsUserDownlink` / `statsUserOnline` 字段；重启 `x-ui` 失败时自动停止服务、还原备份并清理 `-wal` / `-shm` 后拉起。
+* **内存对齐与 `--check` 联动预警**：将 1G `x-ui` `GOMEMLIMIT` 提升对齐至 `450MiB`/`480MiB`（1501–3500MB 保持 `1024MiB`）；`--check` 同步展示当前硬件档位、`GOMEMLIMIT` 与 `policy.levels.0`，当 `MemTotal <= 3500MB` 且 `bufferSize >= 1024` 时高亮警告高并发 GC 卡顿风险。
 
 ### v1.19.8
 * **3x-ui Xray 连接策略安全调优模块（菜单 `4` / `--xui-policy`）**：自动定位 `x-ui.db` 并用 SQLite `.backup()` 创建带 `PRAGMA integrity_check` 校验的备份，一键应用 Emby + 网页稳态策略（`handshake=8`, `connIdle=600`, `uplinkOnly=2`, `downlinkOnly=10`；`>=1800MB` 内存同步设置 `bufferSize=1024`，`1G` 机器保持默认防 OOM），支持修改前后只读预览、一键恢复备份以及启动异常自动回滚；缺少 `python3` 时自动安装。
