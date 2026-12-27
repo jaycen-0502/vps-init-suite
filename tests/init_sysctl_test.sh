@@ -206,4 +206,107 @@ PY
   grep -q "风险:" <<<"$so_clean" || { echo "Expected tcpUserTimeout < probe window warning: $so_clean" >&2; exit 1; }
 fi
 
+# 13. Verify stale fq maxrate removal (mq and single-queue) + verify_optimization reverse warning
+TC_LOG="${TMP_DIR}/tc.log"
+TC_STATE="${TMP_DIR}/tc_state"
+FQ_SNIPPET="${TMP_DIR}/fq_snippet.sh"
+sed -n '/^# 4\. 强制即时生效 fq 队列/,/^# 5\. 多核单队列网卡/p' "${TEST_ROOT}/init.sh" | sed '$d' > "$FQ_SNIPPET"
+grep -q 'HAS_ACTIVE_MAXRATE' "$FQ_SNIPPET" || { echo "Failed to extract fq snippet" >&2; exit 1; }
+
+cat > "${MOCK_BIN}/tc" <<EOF
+#!/usr/bin/env bash
+printf '%s\n' "\$*" >> "${TC_LOG}"
+case "\$1 \$2" in
+  "qdisc show")
+    cat "${TC_STATE}"
+    ;;
+  "class show")
+    if grep -q '^qdisc mq 1:' "${TC_STATE}"; then
+      printf 'class mq 1:1 root\nclass mq 1:2 root\n'
+    fi
+    ;;
+esac
+exit 0
+EOF
+chmod +x "${MOCK_BIN}/tc"
+
+# 13a. mq 1: with stale maxrate 450Mbit must del + replace both child queues when FQ_MAXRATE_MBIT=0
+: > "$TC_LOG"
+cat > "$TC_STATE" <<'EOF'
+qdisc mq 1: root
+qdisc fq 8001: parent 1:1 limit 10000p maxrate 450Mbit refill_delay 40ms
+qdisc fq 8002: parent 1:2 limit 10000p maxrate 450Mbit refill_delay 40ms
+EOF
+DEF_DEV="eth7" FQ_MAXRATE_MBIT=0 bash "$FQ_SNIPPET"
+grep -qx 'qdisc del dev eth7 parent 1:1' "$TC_LOG" || { echo "Expected mq del parent 1:1"; cat "$TC_LOG"; exit 1; }
+grep -qx 'qdisc replace dev eth7 parent 1:1 fq' "$TC_LOG" || { echo "Expected mq replace parent 1:1 fq"; cat "$TC_LOG"; exit 1; }
+grep -qx 'qdisc del dev eth7 parent 1:2' "$TC_LOG" || { echo "Expected mq del parent 1:2"; cat "$TC_LOG"; exit 1; }
+grep -qx 'qdisc replace dev eth7 parent 1:2 fq' "$TC_LOG" || { echo "Expected mq replace parent 1:2 fq"; cat "$TC_LOG"; exit 1; }
+
+# 13b. single-queue with stale maxrate 450Mbit must del + replace root when FQ_MAXRATE_MBIT=0
+: > "$TC_LOG"
+printf 'qdisc fq 8001: root limit 10000p maxrate 450Mbit refill_delay 40ms\n' > "$TC_STATE"
+DEF_DEV="eth0" FQ_MAXRATE_MBIT=0 bash "$FQ_SNIPPET"
+grep -qx 'qdisc del dev eth0 root' "$TC_LOG" || { echo "Expected single-queue del root"; cat "$TC_LOG"; exit 1; }
+grep -qx 'qdisc replace dev eth0 root fq' "$TC_LOG" || { echo "Expected single-queue replace root fq"; cat "$TC_LOG"; exit 1; }
+
+# 13c. maxrate unlimited must NOT trigger del
+: > "$TC_LOG"
+printf 'qdisc fq 8001: root limit 10000p maxrate unlimited refill_delay 40ms\n' > "$TC_STATE"
+DEF_DEV="eth0" FQ_MAXRATE_MBIT=0 bash "$FQ_SNIPPET"
+if grep -q 'qdisc del' "$TC_LOG"; then
+  echo "Unexpected del when maxrate is unlimited" >&2
+  cat "$TC_LOG" >&2
+  exit 1
+fi
+
+# 13d. verify_optimization must warn when FQ_MAXRATE_MBIT=0 but maxrate 450Mbit remains, and pass when cleared
+cat > "${MOCK_BIN}/ip" <<'EOF'
+#!/usr/bin/env bash
+if [[ "$*" == "-4 route show default" ]]; then
+  printf 'default via 192.0.2.1 dev eth7 initcwnd 32 initrwnd 32\n'
+fi
+exit 0
+EOF
+cat > "${MOCK_BIN}/curl" <<'EOF'
+#!/usr/bin/env bash
+printf 'HTTP/2 204\r\n'
+exit 0
+EOF
+chmod +x "${MOCK_BIN}/ip" "${MOCK_BIN}/curl"
+cat > "${MOCK_BIN}/sysctl" <<'EOF'
+#!/usr/bin/env bash
+if [[ "$1" == "-n" ]]; then
+  case "$2" in
+    net.ipv4.tcp_congestion_control) echo "bbr" ;;
+    net.ipv4.tcp_slow_start_after_idle) echo "0" ;;
+    net.ipv4.tcp_no_metrics_save) echo "1" ;;
+    net.ipv4.tcp_frto) echo "2" ;;
+    net.ipv4.tcp_rmem) echo "4096 65536 33554432" ;;
+    net.core.wmem_default) echo "262144" ;;
+    net.ipv4.tcp_mem) echo "62656 125312 250624" ;;
+    net.ipv4.tcp_notsent_lowat) echo "131072" ;;
+    net.ipv4.tcp_syn_retries) echo "3" ;;
+    net.ipv4.tcp_retries2) echo "10" ;;
+    net.ipv4.tcp_keepalive_time) echo "90" ;;
+    net.ipv4.tcp_keepalive_intvl) echo "10" ;;
+    net.ipv4.tcp_keepalive_probes) echo "3" ;;
+    *) echo "0" ;;
+  esac
+fi
+exit 0
+EOF
+chmod +x "${MOCK_BIN}/sysctl"
+ensure_curl() { return 0; }
+save_state
+FQ_MAXRATE_MBIT=0
+FQ_MAXRATE_ARG="off"
+save_state
+printf 'qdisc mq 1: root\nqdisc fq 8001: parent 1:1 limit 10000p maxrate 450Mbit\n' > "$TC_STATE"
+vo_stale=$(verify_optimization 2>&1 || true)
+grep -q '残留软封顶=450Mbit' <<<"$vo_stale" || { echo "Expected stale maxrate WARN in verify_optimization: $vo_stale" >&2; exit 1; }
+printf 'qdisc mq 1: root\nqdisc fq 8003: parent 1:1 limit 10000p refill_delay 40ms\n' > "$TC_STATE"
+vo_clean=$(verify_optimization 2>&1 || true)
+grep -q '\[PASS\] cc=bbr, dev=eth7(fq/无单流限速' <<<"$vo_clean" || { echo "Expected clean fq PASS in verify_optimization: $vo_clean" >&2; exit 1; }
+
 printf '%s\n' "init sysctl tests passed"

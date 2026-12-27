@@ -1,6 +1,6 @@
 # vps-init-suite
 
-> **纯净无防火墙 · 稳定满速版 Linux VPS 网络调优套件（v1.20.0）**  
+> **纯净无防火墙 · 稳定满速版 Linux VPS 网络调优套件（v1.20.1）**  
 > 专为代理节点（3x-ui / Xray / sing-box）与跨境高吞吐低抖动场景设计，**不启用任何防火墙拦截（端口全通）**，按「带宽 + 延迟 + 并发规模 + 物理内存 + 防撞墙软封顶 + Keepalive 场景档位」多维自适应计算内核参数，统一写入单一真源 `/etc/sysctl.d/99-vps-init-suite.conf`，并内置 7 项状态自检、`--check-sysctl` 冲突/来源审计与 `3x-ui` 策略自适应调优。
 
 * **适用系统**：Debian 12 / 13、Ubuntu 22.04 / 24.04、RHEL / AlmaLinux / Rocky 8 / 9
@@ -8,7 +8,7 @@
 
 ---
 
-## ✨ 核心特性（v1.20.0）
+## ✨ 核心特性（v1.20.1）
 
 1. **2.5× BDP 精细窗口算法**：抵消内核元数据开销，新增 **12MB / 24MB** 过渡档；极速档自动启用 `tcp_adv_win_scale=2`（释放 75% 缓冲为可用通告窗口，1C1G 封顶 12MB 仍享 9MB 真实窗口），高并发档保持 `1` 防 OOM。
 2. **单一真源 + 备份隔离 + 冲突防覆盖**：所有 sysctl 参数统一幂等写入 `/etc/sysctl.d/99-vps-init-suite.conf`（自动迁移旧版 `99-zzz-vps-init.conf` 等 `z` 前缀覆盖链），残留 `.bak`/`.old` 备份统一归档到 `/var/backups/vps-init-suite/`；运行前动态扫描 `/etc/sysctl.d/*.conf` 与 `/etc/sysctl.conf` 的重复键（重点检查 `tcp_keepalive_*`、`tcp_fastopen`、`nf_conntrack_tcp_timeout_established`、`ip_local_port_range`），默认 `report` **不静默破坏用户规则**，支持按需 `--conflict-action comment` / `archive`。
@@ -154,6 +154,10 @@ tc -s qdisc show dev "$DEV"
 ---
 
 ## 📝 更新日志
+
+### v1.20.1
+* **修复 `fq` 关闭限速时残留旧 `maxrate` 的 Bug**：Linux `sch_fq` 的 `fq_change()` 在未传 `TCA_FQ_FLOW_MAX_RATE` 时不会清零旧限速；现切换为 `off`（`FQ_MAXRATE_MBIT=0`）且检测到残留非 `unlimited` 的 `maxrate` 时，会先 `tc qdisc del` 再 `replace` 为无限制 `fq`（同时兼容单队列与多核 `mq` 子队列）。
+* **自检第 2 项反向核验**：当预期关闭限速（`FQ_MAXRATE_MBIT=0`）但主网卡仍残留 `maxrate` 时，明确输出 `[WARN] ... (fq/残留软封顶=...)`，不再误报 `[PASS]`；并补充自动化回归测试。
 
 ### v1.20.0
 * **单一真源与冲突防覆盖**：sysctl 统一幂等写入 `/etc/sysctl.d/99-vps-init-suite.conf`（自动迁移旧版 `99-zzz-vps-init.conf` 等套件文件消除 `z` 前缀覆盖链），运行前动态扫描 `/etc/sysctl.d/*.conf` 与 `/etc/sysctl.conf`（重点标出 `tcp_keepalive_*`、`tcp_fastopen`、`nf_conntrack_tcp_timeout_established`、`ip_local_port_range`），默认 `report` 不静默破坏用户规则，支持 `--conflict-action comment|archive|ask`。

@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
 # ==============================================================================
-# 项目名称: vps-init-suite (init.sh) - 纯净无防火墙稳定满速版 (v1.20.0)
+# 项目名称: vps-init-suite (init.sh) - 纯净无防火墙稳定满速版 (v1.20.1)
 # 适用系统: Debian 12/13, Ubuntu 22.04/24.04, RHEL/AlmaLinux/Rocky 8/9
 # 项目地址: https://github.com/jaycen-0502/vps-init-suite
 # ==============================================================================
 
 set -u
 
-readonly SCRIPT_VERSION="1.20.0"
+readonly SCRIPT_VERSION="1.20.1"
 readonly SYSCTL_DIR="${VPS_SYSCTL_DIR:-/etc/sysctl.d}"
 readonly SYSCTL_CONF_MAIN="${VPS_SYSCTL_CONF:-/etc/sysctl.conf}"
 readonly SYSCTL_TARGET_NAME="99-vps-init-suite.conf"
@@ -1368,6 +1368,10 @@ fi
 TC_BIN=$(command -v tc 2>/dev/null || echo "/sbin/tc")
 if [[ -x "$TC_BIN" && -n "$DEF_DEV" ]]; then
     QDISC_OUT=$("$TC_BIN" qdisc show dev "$DEF_DEV" 2>/dev/null || true)
+    HAS_ACTIVE_MAXRATE=0
+    if grep -oiE 'maxrate[[:space:]]+[^[:space:]]+' <<<"$QDISC_OUT" | awk '{print tolower($2)}' | grep -qv '^unlimited$'; then
+        HAS_ACTIVE_MAXRATE=1
+    fi
     if [[ "${FQ_MAXRATE_MBIT:-0}" =~ ^[0-9]+$ ]] && (( FQ_MAXRATE_MBIT > 0 )); then
         if grep -qE '^qdisc mq ' <<<"$QDISC_OUT"; then
             if grep -qE '^qdisc mq 0:' <<<"$QDISC_OUT"; then
@@ -1379,15 +1383,24 @@ if [[ -x "$TC_BIN" && -n "$DEF_DEV" ]]; then
         else
             "$TC_BIN" qdisc replace dev "$DEF_DEV" root fq maxrate "${FQ_MAXRATE_MBIT}mbit" 2>/dev/null || true
         fi
-    elif grep -qi 'maxrate' <<<"$QDISC_OUT" || ! grep -qw 'fq' <<<"$QDISC_OUT"; then
+    elif (( HAS_ACTIVE_MAXRATE )) || ! grep -qw 'fq' <<<"$QDISC_OUT"; then
         if grep -qE '^qdisc mq ' <<<"$QDISC_OUT"; then
             if grep -qE '^qdisc mq 0:' <<<"$QDISC_OUT"; then
                 "$TC_BIN" qdisc replace dev "$DEF_DEV" root handle 1: mq 2>/dev/null || true
             fi
             while read -r cid; do
-                [[ -n "$cid" ]] && "$TC_BIN" qdisc replace dev "$DEF_DEV" parent "$cid" fq 2>/dev/null || true
+                if [[ -n "$cid" ]]; then
+                    # sch_fq 的 fq_change() 在未传递 TCA_FQ_FLOW_MAX_RATE 时不会清零旧限速，需先 del 再 replace
+                    if (( HAS_ACTIVE_MAXRATE )); then
+                        "$TC_BIN" qdisc del dev "$DEF_DEV" parent "$cid" 2>/dev/null || true
+                    fi
+                    "$TC_BIN" qdisc replace dev "$DEF_DEV" parent "$cid" fq 2>/dev/null || true
+                fi
             done < <("$TC_BIN" class show dev "$DEF_DEV" 2>/dev/null | awk '$1=="class" && $2=="mq" && $3 ~ /^[0-9a-fA-F]+:[0-9a-fA-F]+$/ {print $3}')
         else
+            if (( HAS_ACTIVE_MAXRATE )); then
+                "$TC_BIN" qdisc del dev "$DEF_DEV" root 2>/dev/null || true
+            fi
             "$TC_BIN" qdisc replace dev "$DEF_DEV" root fq 2>/dev/null || true
         fi
     fi
@@ -1882,14 +1895,13 @@ verify_optimization() {
     cur_ka_probes=$(sysctl -n net.ipv4.tcp_keepalive_probes 2>/dev/null || echo "0")
     cur_cwnd=$(ip -4 route show default 2>/dev/null | grep -oE 'initcwnd[[:space:]]+[0-9]+' | awk '{print $2}' | head -n1 || true)
 
-    local def_dev="" qdisc_out="" fq_active=0 fq_rate_str="无单流限速" rps_info=""
+    local def_dev="" qdisc_out="" fq_active=0 fq_rate_str="无单流限速" rps_info="" cur_maxrate=""
     def_dev=$(ip -4 route show default 2>/dev/null | awk '{print $5; exit}')
     if [[ -n "$def_dev" ]] && command -v tc >/dev/null 2>&1; then
         qdisc_out=$(tc qdisc show dev "$def_dev" 2>/dev/null || true)
         if grep -qw "fq" <<<"$qdisc_out"; then
             fq_active=1
-            local cur_maxrate
-            cur_maxrate=$(grep -oiE 'maxrate[[:space:]]+[^[:space:]]+' <<<"$qdisc_out" | head -n1 | awk '{print $2}')
+            cur_maxrate=$(grep -oiE 'maxrate[[:space:]]+[^[:space:]]+' <<<"$qdisc_out" | awk 'tolower($2) != "unlimited" {print $2; exit}' || true)
             [[ -n "$cur_maxrate" ]] && fq_rate_str="软封顶=${cur_maxrate}"
         fi
     fi
@@ -1921,8 +1933,10 @@ verify_optimization() {
     echo -e "   • 带宽与 RTT 设置        : ${BW_MBPS} Mbps / ${RTT_MS} ms (并发档位: ${CONN_TIER} | fq策略: ${FQ_MAXRATE_ARG:-off} | keepalive: ${KEEPALIVE_PROFILE} ${TCP_KA_TIME}/${TCP_KA_INTVL}/${TCP_KA_PROBES})"
 
     if [[ "$cc" == "bbr" && "$idle" == "0" && "$no_metrics" == "1" && "$fq_active" -eq 1 ]]; then
-        if (( ${FQ_MAXRATE_MBIT:-0} > 0 )) && ! grep -qi "maxrate" <<<"$qdisc_out"; then
+        if (( ${FQ_MAXRATE_MBIT:-0} > 0 )) && [[ -z "$cur_maxrate" ]]; then
             echo -e "2. BBR + 主网卡 fq 队列   : ${YELLOW}[WARN] cc=${cc}, fq已生效但 maxrate(${FQ_MAXRATE_MBIT}Mbit) 未挂载，请检查 tc${NC}"
+        elif (( ${FQ_MAXRATE_MBIT:-0} == 0 )) && [[ -n "$cur_maxrate" ]]; then
+            echo -e "2. BBR + 主网卡 fq 队列   : ${YELLOW}[WARN] cc=${cc}, dev=${def_dev}(fq/残留软封顶=${cur_maxrate}), 预期关闭限速，请重跑或清理 tc 队列！${NC}"
         else
             echo -e "2. BBR + 主网卡 fq 队列   : ${GREEN}[PASS] cc=${cc}, dev=${def_dev}(fq/${fq_rate_str}${rps_info}), idle=${idle}, frto=${frto}${NC}"
         fi

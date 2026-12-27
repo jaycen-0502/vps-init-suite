@@ -2,6 +2,13 @@
 
 All notable changes to this project will be documented in this file.
 
+## [v1.20.1] - 2026-12-27
+
+### 修复
+- **修复 `off` 模式下残留旧 `fq maxrate`**：Linux 内核 `sch_fq` 的 `fq_change()` 在未收到 `TCA_FQ_FLOW_MAX_RATE` 时会保留原有 `flow_max_rate`（导致 5G 落地机曾因先跑过 450Mbit 限速而在切回 `5000 30 1 off` 后仍被锁死在 `450Mbit`）；现检测到残留非 `unlimited` 的 `maxrate` 且目标为 `FQ_MAXRATE_MBIT=0` 时，自动先 `tc qdisc del` 再 `replace` 为无限制 `fq`（兼容单队列与多核 `mq` 子队列）。
+- **自检第 2 项补齐残留限速告警**：`verify_optimization()` 在 `FQ_MAXRATE_MBIT=0` 且网卡仍存在有效 `maxrate` 时输出 `[WARN] ... (fq/残留软封顶=...)`，避免误报 `[PASS]`；并忽略 `maxrate unlimited`。
+- **测试覆盖**：在 `tests/init_sysctl_test.sh` 中新增 `mq` / 单队列残留 `450Mbit` 清理、`unlimited` 不误删以及自检反向告警回归测试。
+
 ## [v1.20.0] - 2026-12-27
 
 ### 新增与优化
