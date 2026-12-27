@@ -2,6 +2,15 @@
 
 All notable changes to this project will be documented in this file.
 
+## [v1.20.0] - 2026-12-27
+
+### 新增与优化
+- **单一真源与冲突防覆盖**：将 `init.sh` 的 sysctl 写入目标统一为 `/etc/sysctl.d/99-vps-init-suite.conf`，自动迁移旧版套件生成的 `99-zzz-vps-init.conf` 等 `z` 前缀覆盖文件；运行前动态扫描 `/etc/sysctl.d/*.conf`、系统目录及 `/etc/sysctl.conf`（重点关注 `net.ipv4.tcp_keepalive_*`、`net.ipv4.tcp_fastopen`、`net.netfilter.nf_conntrack_tcp_timeout_established`、`net.ipv4.ip_local_port_range`），默认 `report` 仅报告不破坏用户手动规则，提供 `--conflict-action comment|archive|ask` 安全注释或迁出选项；移除写完后用 `sysctl -p` 掩盖高优先级冲突的做法，仅执行 `sysctl --system` 与重启后保持一致。
+- **备份隔离**：残留于 `/etc/sysctl.d/` 下的 `.bak`、`.bak.*`、`.old`、`.orig`、`.save`、`*~` 等历史备份及所有 sysctl 修改前备份统一归档至 `/var/backups/vps-init-suite/`。
+- **Keepalive 场景档位**：保留 `BBR + fq` 基线，新增 `standard` (`90/10/3`)、`social`/`kakao` (`30/10/3`) 与 `fast` (`20/5/3`) 三档（支持交互第 5 步、第 5 位置参数或 `--keepalive` / `--profile` / `--ka`），并在 `--check-sysctl` / `--check` 中只读审计 `3x-ui/Xray` `sockopt.tcpUserTimeout` 避免叠加导致假死。
+- **幂等写入与 `--check-sysctl` 审计（主菜单 `5`）**：写入前校验无内部重复键且内容一致时跳过覆盖与重复备份；`--check-sysctl` 输出「最终生效值 vs 预期值」及「最后一个写入该键的文件路径:行号」，并检查残留备份、旧版 `z` 前缀文件及跨文件/单文件重复键。
+- **自动化测试**：新增 `tests/init_sysctl_test.sh` 覆盖单一真源、备份隔离、冲突检测与安全注释/迁出、幂等性、Keepalive 档位、`--check-sysctl` 漂移检出及 `tcpUserTimeout` 风险告警。
+
 ## [v1.19.9] - 2026-12-04
 
 ### 新增与优化

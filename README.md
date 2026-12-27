@@ -1,22 +1,23 @@
 # vps-init-suite
 
-> **纯净无防火墙 · 稳定满速版 Linux VPS 网络调优套件（v1.19.9）**  
-> 专为代理节点（3x-ui / Xray / sing-box）与跨境高吞吐低抖动场景设计，**不启用任何防火墙拦截（端口全通）**，按「带宽 + 延迟 + 并发规模 + 物理内存 + 防撞墙软封顶」多维自适应计算内核参数，并内置严格 7 项自检与 `3x-ui` 策略自适应调优。
+> **纯净无防火墙 · 稳定满速版 Linux VPS 网络调优套件（v1.20.0）**  
+> 专为代理节点（3x-ui / Xray / sing-box）与跨境高吞吐低抖动场景设计，**不启用任何防火墙拦截（端口全通）**，按「带宽 + 延迟 + 并发规模 + 物理内存 + 防撞墙软封顶 + Keepalive 场景档位」多维自适应计算内核参数，统一写入单一真源 `/etc/sysctl.d/99-vps-init-suite.conf`，并内置 7 项状态自检、`--check-sysctl` 冲突/来源审计与 `3x-ui` 策略自适应调优。
 
 * **适用系统**：Debian 12 / 13、Ubuntu 22.04 / 24.04、RHEL / AlmaLinux / Rocky 8 / 9
 * **适用机型**：512MB / 1C1G 小内存机至大内存高带宽机器，兼容单队列与多核 `mq` 多队列网卡
 
 ---
 
-## ✨ 核心特性（v1.19.9）
+## ✨ 核心特性（v1.20.0）
 
 1. **2.5× BDP 精细窗口算法**：抵消内核元数据开销，新增 **12MB / 24MB** 过渡档；极速档自动启用 `tcp_adv_win_scale=2`（释放 75% 缓冲为可用通告窗口，1C1G 封顶 12MB 仍享 9MB 真实窗口），高并发档保持 `1` 防 OOM。
-2. **免重启即时 `fq` + 智能防撞墙单流软封顶（`fq maxrate`）**：针对 200M / 250M / 500M 等中小端口跨洋机房硬限速墙，`smart` 模式自动按 90% 施加单流软封顶压低重传；1G / 近程不限速机器也会立即将 `fq_codel`/`pfifo_fast` 无损切为 `fq`（兼容单队列与多核 `mq` 网卡），无需重启直接生效。
-3. **Emby 看剧与多图网页深度优化**：极速缩短 `tcp_keepalive_time=90`（`intvl=10`），专治暂停看剧 2–3 分钟后 NAT 断链假死；多核单接收队列网卡自动启用 **RPS 软中断负载均衡**，防止高码率 4K 视频压爆 CPU0；亚太/跨洋/高并发自适应 `initcwnd`（支持 IPv4/IPv6 双栈同步），`tcp_syn_retries`/`tcp_synack_retries`=`3`、`tcp_retries2`=`10` 降裂图防断流。
-4. **智能防覆写 ECS DNS**：自动适配 `systemd-resolved`（开启 0ms 本地缓存并从 `systemd-networkd` / `NetworkManager` 拦截 DHCP 抢占）或 `resolv.conf` 加锁，统一配置 `8.8.8.8` 主用 / `1.1.1.1` 备用。
-5. **双栈防黑洞与 MSS 钳制**：自动探测残废 IPv6 并内核禁用，避免 3.6s 超时假死；有效双栈则同步开启 IPv4 `1380` / IPv6 `1340` TCP MSS 钳制防分片。
-6. **防爆内存守护与精准授时**：按磁盘余量自动创建 1G–2G Swap（跳过 LXC/OpenVZ），为 `x-ui` 注入自适应 `GOMEMLIMIT` / `GOGC` / `OOMScoreAdjust`，限制 `journald` 日志体积，配置 Chrony 毫秒级时间同步保障 REALITY / TLS 握手。
-7. **7 项落地自检**：逐项比对内核实测值与预期值，并直接检测主网卡 `tc qdisc` 是否已生效 `fq`（未生效时自动提示 `reboot`）。
+2. **单一真源 + 备份隔离 + 冲突防覆盖**：所有 sysctl 参数统一幂等写入 `/etc/sysctl.d/99-vps-init-suite.conf`（自动迁移旧版 `99-zzz-vps-init.conf` 等 `z` 前缀覆盖链），残留 `.bak`/`.old` 备份统一归档到 `/var/backups/vps-init-suite/`；运行前动态扫描 `/etc/sysctl.d/*.conf` 与 `/etc/sysctl.conf` 的重复键（重点检查 `tcp_keepalive_*`、`tcp_fastopen`、`nf_conntrack_tcp_timeout_established`、`ip_local_port_range`），默认 `report` **不静默破坏用户规则**，支持按需 `--conflict-action comment` / `archive`。
+3. **免重启即时 `fq` + 智能防撞墙单流软封顶（`fq maxrate`）**：针对 200M / 250M / 500M 等中小端口跨洋机房硬限速墙，`smart` 模式自动按 90% 施加单流软封顶压低重传；1G / 近程不限速机器也会立即将 `fq_codel`/`pfifo_fast` 无损切为 `fq`（兼容单队列与多核 `mq` 网卡），无需重启直接生效。
+4. **场景化 Keepalive 档位（保留 BBR + `fq` 基线）**：提供 `standard` (`90/10/3`，Emby 默认)、`social` (`30/10/3`，Kakao / TG / LINE 长连接稳态) 与 `fast` (`20/5/3`，超短 NAT 极速保活) 三档，并在自检中自动审计 `3x-ui/Xray` 出站 `sockopt.tcpUserTimeout` 防止与 Keepalive 叠加假死。
+5. **Emby 看剧与多图网页深度优化**：多核单接收队列网卡自动启用 **RPS 软中断负载均衡**，防止高码率 4K 视频压爆 CPU0；亚太/跨洋/高并发自适应 `initcwnd`（支持 IPv4/IPv6 双栈同步），`tcp_syn_retries`/`tcp_synack_retries`=`3`、`tcp_retries2`=`10` 降裂图防断流。
+6. **智能防覆写 ECS DNS**：自动适配 `systemd-resolved`（开启 0ms 本地缓存并从 `systemd-networkd` / `NetworkManager` 拦截 DHCP 抢占）或 `resolv.conf` 加锁，统一配置 `8.8.8.8` 主用 / `1.1.1.1` 备用。
+7. **双栈防黑洞与 MSS 钳制**：自动探测残废 IPv6 并内核禁用，避免 3.6s 超时假死；有效双栈则同步开启 IPv4 `1380` / IPv6 `1340` TCP MSS 钳制防分片。
+8. **防爆内存守护、精准授时与全面自检**：按磁盘余量自动创建 1G–2G Swap（跳过 LXC/OpenVZ），为 `x-ui` 注入自适应 `GOMEMLIMIT` / `GOGC` / `OOMScoreAdjust`，限制 `journald` 日志体积，配置 Chrony 毫秒级校时；支持 `--check` 7 项状态报告与 `--check-sysctl` 逐键「最终生效值 vs 预期值 + 最后写入文件」审计。
 
 ---
 
@@ -46,7 +47,7 @@
 ### 2. 命令行一键直跑（无人值守，若无 `curl` 可在前面拼装上面的自动安装段）
 
 ```bash
-# 语法格式: init.sh [带宽Mbps] [延迟ms] [并发档位1|2] [fq封顶策略(可选,默认smart)]
+# 语法格式: init.sh [选项] [带宽Mbps] [延迟ms] [并发档位1|2] [fq封顶策略] [keepalive档位]
 
 # 示例 1: 250M 美西精品线（自动命中 12MB + initcwnd 20 + fq maxrate 225Mbit）
 bash <(curl -fsSL "https://raw.githubusercontent.com/jaycen-0502/vps-init-suite/main/init.sh?t=$(date +%s)") 250 160 1
@@ -69,6 +70,12 @@ bash <(curl -fsSL "https://raw.githubusercontent.com/jaycen-0502/vps-init-suite/
 
 # 示例 7: 仅运行 7 项系统调优状态严格自检（含硬件档位、GOMEMLIMIT、policy.levels.0 与高并发 GC 预警）
 bash <(curl -fsSL "https://raw.githubusercontent.com/jaycen-0502/vps-init-suite/main/init.sh?t=$(date +%s)") --check
+
+# 示例 8: Kakao / TG / LINE 社交长连接档 (keepalive 30/10/3) + 冲突安全注释
+bash <(curl -fsSL "https://raw.githubusercontent.com/jaycen-0502/vps-init-suite/main/init.sh?t=$(date +%s)") 500 160 1 smart --keepalive social --conflict-action comment
+
+# 示例 9: sysctl 单一真源审计（输出 最终生效值 vs 预期值、最后写入文件、冲突/备份与 tcpUserTimeout 风险）
+bash <(curl -fsSL "https://raw.githubusercontent.com/jaycen-0502/vps-init-suite/main/init.sh?t=$(date +%s)") --check-sysctl
 ```
 
 > **提示**：向后兼容 3 参数调用；不传第 4 参数时默认启用 `smart` 策略。如果自检第 2 项提示主网卡当前非 `fq` 队列（常见于全新开机的系统），请执行一次 `reboot` 让 `fq` 队列和 BBR pacing 彻底生效。
@@ -83,6 +90,8 @@ bash <(curl -fsSL "https://raw.githubusercontent.com/jaycen-0502/vps-init-suite/
 | 第 2 参 | `RTT_MS` | `160` | 到国内典型往返延迟（单位 `ms`：港/日/新填 `35–50`，美西直连填 `160`，国际落地填 `30`） |
 | 第 3 参 | `CONN_TIER` | `1` | `1` = 常规/低中并发极速档（≤500 连接，单线程与 4K/8K 视频优先）<br>`2` = 多人高并发稳态档（1000–3000+ 连接，防爆内存与稳态优先） |
 | 第 4 参 | `FQ_MAXRATE` | `smart` | `smart` = **智能模式**：`带宽 ≤ 500M 且 延迟 ≥ 100ms` 自动按 90% 带宽封顶，1G+ 大口子或近程不限速<br>`auto` = **强制 90%**：无视带宽/延迟，强制按 `BW_MBPS × 90%` 单流封顶（适合有硬限速墙的 1G 口）<br>`off` = **关闭封顶**：不设置 `maxrate`（如此前挂载过封顶，会自动干净清除）<br>`纯数字` = **自定义 Mbps**：手动指定精确单流软封顶（如 `225`、`450`） |
+| 第 5 参 / `--keepalive` | `KEEPALIVE_PROFILE` | `standard` | `standard` = `90/10/3`（Emby 追剧与常规均衡默认）<br>`social`（别名 `kakao`）= `30/10/3`（Kakao / TG / LINE 长连接稳态）<br>`fast` = `20/5/3`（超短 NAT 极速保活，注意勿与过小 `sockopt.tcpUserTimeout` 叠加） |
+| `--conflict-action` | `CONFLICT_ACTION` | `report`（交互为 `ask`） | `report` = 仅输出冲突来源，不修改用户文件（默认最安全）<br>`comment` = 备份后仅注释冲突键，保留其他规则<br>`archive` = 迁出冲突 `.conf`（`/etc/sysctl.conf` 仅注释冲突键） |
 
 ---
 
@@ -134,7 +143,8 @@ tc -s qdisc show dev "$DEV"
 
 | 路径 | 作用 |
 | :--- | :--- |
-| `/etc/sysctl.d/99-zzz-vps-init.conf` | 核心内核与 TCP/UDP 调优参数（自动备份清理旧版冲突文件至 `/var/lib/vps-init-suite/backups`） |
+| `/etc/sysctl.d/99-vps-init-suite.conf` | 单一真源核心内核与 TCP/UDP 调优参数（不保留 `99-zzz-*` 覆盖链） |
+| `/var/backups/vps-init-suite/` | 统一隔离归档历史 `.bak`/`.old`、旧版套件迁移文件及冲突备份 |
 | `/etc/default/vps-init-opt` | 持久化记录当前生效的带宽、RTT、档位、`initcwnd`、`fq maxrate` 等状态 |
 | `/usr/local/sbin/vps-init-runtime.sh` | 开机/网卡重载执行的运行时规则（MSS 1380/1340、自适应 `initcwnd`、`fq maxrate`、DNS 纠偏） |
 | `/etc/systemd/system/proxy-mss.service` | 开机自启守护服务（同时联动 `/etc/network/if-up.d/99-initcwnd`） |
@@ -144,6 +154,12 @@ tc -s qdisc show dev "$DEV"
 ---
 
 ## 📝 更新日志
+
+### v1.20.0
+* **单一真源与冲突防覆盖**：sysctl 统一幂等写入 `/etc/sysctl.d/99-vps-init-suite.conf`（自动迁移旧版 `99-zzz-vps-init.conf` 等套件文件消除 `z` 前缀覆盖链），运行前动态扫描 `/etc/sysctl.d/*.conf` 与 `/etc/sysctl.conf`（重点标出 `tcp_keepalive_*`、`tcp_fastopen`、`nf_conntrack_tcp_timeout_established`、`ip_local_port_range`），默认 `report` 不静默破坏用户规则，支持 `--conflict-action comment|archive|ask`。
+* **备份隔离**：所有残留 `.bak`/`.old` 备份、旧版迁移文件与修改前备份统一归档至 `/var/backups/vps-init-suite/`，不在 `/etc/sysctl.d/` 下留存历史备份。
+* **Keepalive 场景档位与 `tcpUserTimeout` 审计**：保留 BBR + `fq` 基线，新增 `--keepalive <standard|social|fast>`（`90/10/3`、`30/10/3`、`20/5/3`），并在 `--check-sysctl` / `--check` 中只读检测 `3x-ui/Xray` `sockopt.tcpUserTimeout` 叠加假死风险。
+* **新增 `--check-sysctl`（及主菜单 `5`）**：逐键输出「最终生效值 vs 预期值」与「最后写入文件路径:行号」，校验单文件内部无重复键、无覆盖冲突与无残留 `.bak`；重复执行幂等跳过无多余备份。
 
 ### v1.19.9
 * **重构 `--xui-policy` 为三档六模式自适应调优**：新增 `--xui-policy [menu|auto|social|stream|show|restore]` 子命令支持，按物理内存与 CPU 核数自动分为**轻量档（<=1500MB）**、**主力档（1501–3500MB）**与**大内存档（>3500MB）**，并细分**多客户/社交稳态档 (`social`/`auto`)** 与 **单人 4K 串流档 (`stream`)**（单核下 `stream` 自动收紧 `bufferSize` 防爆）。

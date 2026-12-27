@@ -1,15 +1,19 @@
 #!/usr/bin/env bash
 # ==============================================================================
-# 项目名称: vps-init-suite (init.sh) - 纯净无防火墙稳定满速版 (v1.19.9)
+# 项目名称: vps-init-suite (init.sh) - 纯净无防火墙稳定满速版 (v1.20.0)
 # 适用系统: Debian 12/13, Ubuntu 22.04/24.04, RHEL/AlmaLinux/Rocky 8/9
 # 项目地址: https://github.com/jaycen-0502/vps-init-suite
 # ==============================================================================
 
 set -u
 
-readonly SCRIPT_VERSION="1.19.9"
-readonly SYSCTL_TARGET="/etc/sysctl.d/99-zzz-vps-init.conf"
-readonly STATE_FILE="/etc/default/vps-init-opt"
+readonly SCRIPT_VERSION="1.20.0"
+readonly SYSCTL_DIR="${VPS_SYSCTL_DIR:-/etc/sysctl.d}"
+readonly SYSCTL_CONF_MAIN="${VPS_SYSCTL_CONF:-/etc/sysctl.conf}"
+readonly SYSCTL_TARGET_NAME="99-vps-init-suite.conf"
+readonly SYSCTL_TARGET="${SYSCTL_DIR}/${SYSCTL_TARGET_NAME}"
+readonly SYSCTL_BACKUP_ROOT="${VPS_SYSCTL_BACKUP_ROOT:-/var/backups/vps-init-suite}"
+readonly STATE_FILE="${VPS_STATE_FILE:-/etc/default/vps-init-opt}"
 readonly RUNTIME_SCRIPT="/usr/local/sbin/vps-init-runtime.sh"
 readonly RUNTIME_SERVICE="/etc/systemd/system/proxy-mss.service"
 readonly XUI_DROPIN_DIR="/etc/systemd/system/x-ui.service.d"
@@ -18,6 +22,15 @@ readonly RESOLVED_DROPIN_DIR="/etc/systemd/resolved.conf.d"
 readonly RESOLVED_DROPIN_FILE="${RESOLVED_DROPIN_DIR}/99-vps-init-dns.conf"
 readonly BACKUP_ROOT="/var/lib/vps-init-suite/backups"
 readonly XUI_POLICY_BACKUP_DIR="${BACKUP_ROOT}/xui-policy"
+readonly SYSCTL_SCAN_SYSTEM_DIRS="${VPS_SYSCTL_SCAN_SYSTEM_DIRS:-1}"
+readonly SYSCTL_FOCUS_KEYS=(
+    "net.ipv4.tcp_keepalive_time"
+    "net.ipv4.tcp_keepalive_intvl"
+    "net.ipv4.tcp_keepalive_probes"
+    "net.ipv4.tcp_fastopen"
+    "net.netfilter.nf_conntrack_tcp_timeout_established"
+    "net.ipv4.ip_local_port_range"
+)
 
 RED='\033[0;31m'
 GREEN='\033[0;32m'
@@ -90,6 +103,12 @@ CONN_TIER=1
 FQ_MAXRATE_ARG="smart"
 FQ_MAXRATE_MBIT=0
 INIT_CWND=20
+KEEPALIVE_PROFILE="standard"
+KEEPALIVE_LABEL="常规均衡/Emby (90/10/3)"
+TCP_KA_TIME=90
+TCP_KA_INTVL=10
+TCP_KA_PROBES=3
+CC_ALGO="bbr"
 TCP_MAX_BUF=12582912
 TCP_DEF_BUF=32768
 TCP_MEM_PAGES="20480 40960 71680"
@@ -106,6 +125,9 @@ JOURNAL_MEM_MAX="15M"
 PROFILE_DESC="1G-均衡极速档"
 IPV6_ENABLED=0
 DNS_MODE="resolv.conf"
+CLI_KEEPALIVE_PROFILE=""
+CLI_CONFLICT_ACTION=""
+INTERACTIVE_RUN=0
 
 save_state() {
     mkdir -p "$(dirname "$STATE_FILE")"
@@ -117,6 +139,11 @@ CONN_TIER=${CONN_TIER}
 FQ_MAXRATE_ARG="${FQ_MAXRATE_ARG}"
 FQ_MAXRATE_MBIT=${FQ_MAXRATE_MBIT}
 INIT_CWND=${INIT_CWND}
+KEEPALIVE_PROFILE="${KEEPALIVE_PROFILE}"
+TCP_KA_TIME=${TCP_KA_TIME}
+TCP_KA_INTVL=${TCP_KA_INTVL}
+TCP_KA_PROBES=${TCP_KA_PROBES}
+CC_ALGO="${CC_ALGO}"
 TCP_MAX_BUF=${TCP_MAX_BUF}
 TCP_DEF_BUF=${TCP_DEF_BUF}
 TCP_MEM_PAGES="${TCP_MEM_PAGES}"
@@ -140,42 +167,1033 @@ load_state() {
     if [[ -r "$STATE_FILE" ]]; then
         # shellcheck disable=SC1090
         source "$STATE_FILE"
+        normalize_keepalive_profile "${KEEPALIVE_PROFILE:-standard}" >/dev/null 2>&1 || normalize_keepalive_profile standard
     fi
 }
 
-# 清理可能覆盖本脚本参数的旧版/第三方 sysctl 配置
-clean_conflicting_sysctl() {
-    local conflict_files=(
-        98-disable-ipv6.conf
-        99-proxy-speed.conf
-        99-conntrack.conf
-        99-swap.conf
-        99-vps-init-suite.conf
-        99-vps-init-suite-swap.conf
-        99-vps-init-opt.conf
-        99-us-speed-test.conf
-        99-1g-high-conn.conf
-        99-high-conn.conf
-        99-lowmem-patch.conf
-        99-us-200m.conf
-        99-zzz-lowmem-override.conf
-        99-proxy-experience.conf
-        99-fix-ipv6.conf
-    )
-    local f path backup_dir=""
-    for f in "${conflict_files[@]}"; do
-        path="/etc/sysctl.d/${f}"
-        if [[ -e "$path" && "$path" != "$SYSCTL_TARGET" ]]; then
-            if [[ -z "$backup_dir" ]]; then
-                backup_dir="${BACKUP_ROOT}/init-conflicts-$(date +%Y%m%d-%H%M%S)"
-                mkdir -p "$backup_dir"
-            fi
-            cp -a "$path" "${backup_dir}/${f}" 2>/dev/null || true
-            rm -f -- "$path"
+# ==============================================================================
+# Keepalive 场景档位与 sysctl 单一真源冲突管理模块
+# ==============================================================================
+normalize_keepalive_profile() {
+    local raw
+    raw=$(printf '%s' "${1:-standard}" | tr '[:upper:]' '[:lower:]')
+    case "$raw" in
+        standard|default|emby|90|"")
+            KEEPALIVE_PROFILE="standard"
+            KEEPALIVE_LABEL="常规均衡/Emby (90/10/3)"
+            TCP_KA_TIME=90
+            TCP_KA_INTVL=10
+            TCP_KA_PROBES=3
+            ;;
+        social|kakao|longconn|tg|line|30)
+            KEEPALIVE_PROFILE="social"
+            KEEPALIVE_LABEL="长连接/社交稳态 (30/10/3, Kakao/TG/LINE)"
+            TCP_KA_TIME=30
+            TCP_KA_INTVL=10
+            TCP_KA_PROBES=3
+            ;;
+        fast|realtime|aggressive|20)
+            KEEPALIVE_PROFILE="fast"
+            KEEPALIVE_LABEL="极速保活 (20/5/3, 超短NAT)"
+            TCP_KA_TIME=20
+            TCP_KA_INTVL=5
+            TCP_KA_PROBES=3
+            ;;
+        *)
+            return 1
+            ;;
+    esac
+    return 0
+}
+
+normalize_conflict_action() {
+    local raw
+    raw=$(printf '%s' "${1:-report}" | tr '[:upper:]' '[:lower:]')
+    case "$raw" in
+        report|none|keep|warn) printf '%s\n' "report" ;;
+        comment|disable)       printf '%s\n' "comment" ;;
+        archive|move|migrate)  printf '%s\n' "archive" ;;
+        ask|prompt)            printf '%s\n' "ask" ;;
+        *)                     return 1 ;;
+    esac
+}
+
+is_suite_managed_sysctl() {
+    local path="$1"
+    [[ -f "$path" ]] || return 1
+    head -n 10 "$path" 2>/dev/null | grep -qE '^#[[:space:]]*Managed by vps-init-suite'
+}
+
+is_stray_sysctl_bak() {
+    local path="$1"
+    local name
+    [[ -e "$path" || -L "$path" ]] || return 1
+    [[ ! -d "$path" ]] || return 1
+    name=$(basename "$path")
+    [[ "$name" == *.conf ]] && return 1
+    case "$name" in
+        *.bak|*.bak.*|*.bak-*|*.backup|*.backup.*|*.old|*.orig|*.save|*.dpkg-old|*.dpkg-dist|*.disabled|*~|*.swp|*.tmp)
+            return 0
+            ;;
+        *)
+            return 1
+            ;;
+    esac
+}
+
+is_focus_sysctl_key() {
+    local key="$1" fk
+    for fk in "${SYSCTL_FOCUS_KEYS[@]}"; do
+        [[ "$key" == "$fk" ]] && return 0
+    done
+    return 1
+}
+
+sysctl_real_path() {
+    local p="$1"
+    if command -v readlink >/dev/null 2>&1; then
+        readlink -f -- "$p" 2>/dev/null || printf '%s\n' "$p"
+    else
+        printf '%s\n' "$p"
+    fi
+}
+
+make_unique_dest() {
+    local dir="$1" name="$2"
+    local dest="${dir}/${name}"
+    local i=1
+    while [[ -e "$dest" || -L "$dest" ]]; do
+        dest="${dir}/${name}.${i}"
+        i=$((i + 1))
+    done
+    printf '%s\n' "$dest"
+}
+
+# 扫描并归档 /etc/sysctl.d/ 下残留的历史 .bak/.old 等备份文件到 /var/backups/vps-init-suite/
+list_stray_sysctl_baks() {
+    [[ -d "$SYSCTL_DIR" ]] || return 0
+    local p
+    shopt -s nullglob dotglob
+    for p in "$SYSCTL_DIR"/*; do
+        if is_stray_sysctl_bak "$p"; then
+            printf '%s\n' "$p"
         fi
     done
-    if [[ -n "$backup_dir" ]]; then
-        log_warn "已备份并清理旧版冲突 sysctl 碎片（防止参数覆盖打架），备份目录: ${backup_dir}"
+    shopt -u dotglob nullglob
+}
+
+archive_stray_sysctl_baks() {
+    local -a baks=()
+    local p dest bak_dir=""
+    while IFS= read -r p; do
+        [[ -n "$p" ]] && baks+=("$p")
+    done < <(list_stray_sysctl_baks)
+
+    (( ${#baks[@]} == 0 )) && return 0
+
+    bak_dir="${SYSCTL_BACKUP_ROOT}/archived-bak-$(date +%Y%m%d-%H%M%S)"
+    mkdir -p "$bak_dir"
+    chmod 0700 "$bak_dir" 2>/dev/null || true
+    for p in "${baks[@]}"; do
+        dest=$(make_unique_dest "$bak_dir" "$(basename "$p")")
+        if mv -- "$p" "$dest" 2>/dev/null; then
+            log_ok "已归档残留备份: ${p} -> ${dest}"
+        else
+            log_warn "归档残留备份失败: ${p}"
+        fi
+    done
+}
+
+# 迁移由旧版 vps-init-suite 生成的非真源 .conf（如 99-zzz-vps-init.conf），消除 z 前缀覆盖链
+list_legacy_managed_sysctl() {
+    [[ -d "$SYSCTL_DIR" ]] || return 0
+    local target_real p p_real
+    target_real=$(sysctl_real_path "$SYSCTL_TARGET")
+    shopt -s nullglob
+    for p in "$SYSCTL_DIR"/*.conf; do
+        [[ -f "$p" && ! -L "$p" ]] || continue
+        p_real=$(sysctl_real_path "$p")
+        [[ "$p_real" == "$target_real" ]] && continue
+        if is_suite_managed_sysctl "$p"; then
+            printf '%s\n' "$p"
+        fi
+    done
+    shopt -u nullglob
+}
+
+migrate_legacy_managed_sysctl() {
+    local -a legacy=()
+    local p dest bak_dir=""
+    while IFS= read -r p; do
+        [[ -n "$p" ]] && legacy+=("$p")
+    done < <(list_legacy_managed_sysctl)
+
+    (( ${#legacy[@]} == 0 )) && return 0
+
+    bak_dir="${SYSCTL_BACKUP_ROOT}/legacy-managed-$(date +%Y%m%d-%H%M%S)"
+    mkdir -p "$bak_dir"
+    chmod 0700 "$bak_dir" 2>/dev/null || true
+    for p in "${legacy[@]}"; do
+        dest=$(make_unique_dest "$bak_dir" "$(basename "$p")")
+        if mv -- "$p" "$dest" 2>/dev/null; then
+            log_ok "已迁移旧版套件 sysctl 覆盖文件: ${p} -> ${dest}"
+        else
+            log_warn "迁移旧版套件文件失败: ${p}"
+        fi
+    done
+}
+
+# 按 systemd-sysctl / sysctl --system 真实优先级输出加载序列:
+# <scope>|<display_path>|<real_path>|<basename>
+# scope: dir | main-legacy
+list_sysctl_load_files() {
+    local -a search_dirs=("$SYSCTL_DIR")
+    if [[ "$SYSCTL_SCAN_SYSTEM_DIRS" == "1" ]]; then
+        search_dirs+=(/run/sysctl.d /usr/local/lib/sysctl.d /usr/lib/sysctl.d /lib/sysctl.d)
+    fi
+
+    local main_real=""
+    [[ -f "$SYSCTL_CONF_MAIN" ]] && main_real=$(sysctl_real_path "$SYSCTL_CONF_MAIN")
+
+    declare -A seen_name=()
+    declare -A chosen_display=()
+    declare -A chosen_real=()
+    local -a names=()
+    local main_covered=0
+    local dir p bn real_p
+
+    for dir in "${search_dirs[@]}"; do
+        [[ -d "$dir" ]] || continue
+        shopt -s nullglob
+        for p in "$dir"/*.conf; do
+            bn=$(basename "$p")
+            [[ -n "${seen_name[$bn]:-}" ]] && continue
+            seen_name["$bn"]=1
+            # /dev/null 软链接表示屏蔽低优先级同名文件
+            real_p=$(sysctl_real_path "$p")
+            [[ "$real_p" == "/dev/null" ]] && continue
+            [[ -f "$p" && -r "$p" ]] || continue
+            if [[ -L "$p" && -n "$main_real" && "$real_p" == "$main_real" ]]; then
+                chosen_display["$bn"]="${p} (-> ${main_real})"
+                main_covered=1
+            elif [[ -L "$p" ]]; then
+                chosen_display["$bn"]="${p} (-> ${real_p})"
+            else
+                chosen_display["$bn"]="$p"
+            fi
+            chosen_real["$bn"]="$real_p"
+            names+=("$bn")
+        done
+        shopt -u nullglob
+    done
+
+    if (( ${#names[@]} > 0 )); then
+        local sorted_bn
+        while IFS= read -r sorted_bn; do
+            [[ -n "$sorted_bn" ]] || continue
+            printf 'dir|%s|%s|%s\n' "${chosen_display[$sorted_bn]}" "${chosen_real[$sorted_bn]}" "$sorted_bn"
+        done < <(printf '%s\n' "${names[@]}" | LC_ALL=C sort)
+    fi
+
+    # 若 /etc/sysctl.conf 存在且未被 99-sysctl.conf 等软链接覆盖，旧版 procps sysctl --system 会最后加载它
+    if [[ -f "$SYSCTL_CONF_MAIN" && -r "$SYSCTL_CONF_MAIN" && "$main_covered" -eq 0 ]]; then
+        printf 'main-legacy|%s|%s|%s\n' "$SYSCTL_CONF_MAIN" "$main_real" "$(basename "$SYSCTL_CONF_MAIN")"
+    fi
+}
+
+# 解析 sysctl 配置文件中的有效行 -> "<norm_key>\t<norm_val>\t<lineno>"
+parse_sysctl_file_entries() {
+    local file="$1"
+    [[ -f "$file" && -r "$file" ]] || return 0
+    awk '
+    {
+        line = $0
+        sub(/\r$/, "", line)
+        if (line ~ /^[[:space:]]*$/) next
+        if (line ~ /^[[:space:]]*[#;]/) next
+        eq = index(line, "=")
+        if (eq == 0) next
+        key = substr(line, 1, eq - 1)
+        val = substr(line, eq + 1)
+        gsub(/^[[:space:]]+|[[:space:]]+$/, "", key)
+        sub(/^-[[:space:]]*/, "", key)
+        gsub(/\//, ".", key)
+        gsub(/^[[:space:]]+|[[:space:]]+$/, "", val)
+        gsub(/[[:space:]]+/, " ", val)
+        if (key != "") {
+            printf "%s\t%s\t%d\n", key, val, NR
+        }
+    }' "$file"
+}
+
+backup_sysctl_file_once() {
+    local src="$1" bak_dir="$2" safe_name="$3"
+    mkdir -p "$bak_dir"
+    chmod 0700 "$bak_dir" 2>/dev/null || true
+    local dst="${bak_dir}/${safe_name}"
+    if [[ ! -e "$dst" && ! -L "$dst" ]]; then
+        cp -a -- "$src" "$dst" 2>/dev/null || cp -- "$src" "$dst"
+    fi
+}
+
+# 幂等注释指定文件中与 keys_csv 集合冲突的行（保留文件 inode/权限/软链接与所有无关行）
+comment_keys_in_file() {
+    local real_file="$1" bak_dir="$2" keys_newline="$3"
+    local safe_name tmp_file changed=0
+    mkdir -p "$bak_dir"
+    chmod 0700 "$bak_dir" 2>/dev/null || true
+    safe_name=$(printf '%s' "$real_file" | sed 's#^/##; s#/#_#g')
+    tmp_file=$(mktemp "${bak_dir}/.comment.XXXXXX" 2>/dev/null || mktemp)
+
+    local key_file="${bak_dir}/.keys.$$"
+    printf '%s\n' "$keys_newline" | sort -u > "$key_file"
+
+    if awk -v tag="# [disabled by vps-init-suite v${SCRIPT_VERSION}] " '
+        NR == FNR {
+            if ($0 != "") target[$0] = 1
+            next
+        }
+        {
+            raw = $0
+            line = raw
+            sub(/\r$/, "", line)
+            matched = 0
+            if (line !~ /^[[:space:]]*$/ && line !~ /^[[:space:]]*[#;]/) {
+                eq = index(line, "=")
+                if (eq > 0) {
+                    key = substr(line, 1, eq - 1)
+                    gsub(/^[[:space:]]+|[[:space:]]+$/, "", key)
+                    sub(/^-[[:space:]]*/, "", key)
+                    gsub(/\//, ".", key)
+                    if (key in target) matched = 1
+                }
+            }
+            if (matched) {
+                print tag raw
+                hits++
+            } else {
+                print raw
+            }
+        }
+        END {
+            if (hits > 0) exit 0
+            else exit 10
+        }
+    ' "$key_file" "$real_file" > "$tmp_file"; then
+        changed=1
+    fi
+    rm -f -- "$key_file"
+
+    if (( changed )); then
+        backup_sysctl_file_once "$real_file" "$bak_dir" "$safe_name"
+        if cat "$tmp_file" > "$real_file" 2>/dev/null; then
+            rm -f -- "$tmp_file"
+            return 0
+        else
+            rm -f -- "$tmp_file"
+            log_warn "无法写入 ${real_file}（可能只读或已 chattr +i），请手动处理。"
+            return 1
+        fi
+    fi
+    rm -f -- "$tmp_file"
+    return 2
+}
+
+# 生成单一真源 sysctl 内容（保证无重复键）
+render_sysctl_content() {
+    local disable_ipv6_block="$1"
+    local conntrack_block="$2"
+    cat << EOF
+# Managed by vps-init-suite init.sh v${SCRIPT_VERSION}
+# Profile: ${PROFILE_DESC} (${BW_MBPS}Mbps / ${RTT_MS}ms / tier=${CONN_TIER} / initcwnd=${INIT_CWND} / fq_maxrate=${FQ_MAXRATE_MBIT}mbit / keepalive=${KEEPALIVE_PROFILE}:${TCP_KA_TIME}-${TCP_KA_INTVL}-${TCP_KA_PROBES})
+vm.swappiness = 10
+fs.file-max = ${NOFILE_LIMIT}
+net.core.default_qdisc = fq
+net.ipv4.tcp_congestion_control = ${CC_ALGO}
+net.ipv4.tcp_slow_start_after_idle = 0
+net.ipv4.tcp_no_metrics_save = 1
+net.ipv4.tcp_frto = 2
+net.ipv4.tcp_reordering = 6
+net.ipv4.tcp_mtu_probing = 1
+net.ipv4.tcp_base_mss = 1024
+net.ipv4.tcp_fastopen = 2
+net.ipv4.tcp_adv_win_scale = ${TCP_ADV_WIN_SCALE}
+net.ipv4.tcp_moderate_rcvbuf = 1
+net.ipv4.tcp_window_scaling = 1
+net.ipv4.tcp_sack = 1
+net.ipv4.tcp_dsack = 1
+
+# 自适应 TCP 缓冲 + 256KB UDP/QUIC 默认缓冲 (多图/HTTP3/4K视频加速)
+net.core.rmem_max = ${TCP_MAX_BUF}
+net.core.wmem_max = ${TCP_MAX_BUF}
+net.core.rmem_default = 262144
+net.core.wmem_default = 262144
+net.ipv4.tcp_rmem = 4096 ${TCP_DEF_BUF} ${TCP_MAX_BUF}
+net.ipv4.tcp_wmem = 4096 ${TCP_DEF_BUF} ${TCP_MAX_BUF}
+net.ipv4.tcp_mem = ${TCP_MEM_PAGES}
+net.ipv4.udp_rmem_min = 16384
+net.ipv4.udp_wmem_min = 16384
+net.ipv4.tcp_notsent_lowat = ${TCP_NOTSENT_LOWAT}
+
+# 高并发连接复用与场景化 Keepalive (${KEEPALIVE_LABEL})
+# 注意: 若 3x-ui/Xray 出站 sockopt 配置了 tcpUserTimeout，请勿设得过小以免与 Keepalive 叠加触发假死
+net.ipv4.tcp_tw_reuse = 1
+net.ipv4.tcp_fin_timeout = 15
+net.ipv4.tcp_retries2 = 10
+net.ipv4.tcp_syn_retries = 3
+net.ipv4.tcp_synack_retries = 3
+net.ipv4.tcp_orphan_retries = 1
+net.ipv4.tcp_keepalive_time = ${TCP_KA_TIME}
+net.ipv4.tcp_keepalive_intvl = ${TCP_KA_INTVL}
+net.ipv4.tcp_keepalive_probes = ${TCP_KA_PROBES}
+net.ipv4.ip_local_port_range = 10240 65535
+net.core.netdev_max_backlog = ${BACKLOG_LIMIT}
+net.core.somaxconn = ${BACKLOG_LIMIT}
+net.ipv4.tcp_max_syn_backlog = ${BACKLOG_LIMIT}
+net.core.rps_sock_flow_entries = 32768
+
+# IPv6 防假死策略
+${disable_ipv6_block}
+${conntrack_block}
+EOF
+}
+
+# 扫描 /etc/sysctl.d/*.conf 与 /etc/sysctl.conf 中的冲突键，默认仅报告不破坏用户规则
+# 参数: <action: report|comment|archive|ask> <managed_keys_newline>
+scan_and_handle_sysctl_conflicts() {
+    local action="$1"
+    local managed_keys_nl="$2"
+    local target_real main_real=""
+    target_real=$(sysctl_real_path "$SYSCTL_TARGET")
+    [[ -f "$SYSCTL_CONF_MAIN" ]] && main_real=$(sysctl_real_path "$SYSCTL_CONF_MAIN")
+
+    declare -A is_managed_key=()
+    local mk
+    while IFS= read -r mk; do
+        [[ -n "$mk" ]] && is_managed_key["$mk"]=1
+    done <<<"$managed_keys_nl"
+
+    # 先按加载顺序收集各文件与条目
+    local -a load_entries=()
+    local entry scope disp real_p bn
+    local target_seen=0
+    while IFS= read -r entry; do
+        [[ -n "$entry" ]] && load_entries+=("$entry")
+    done < <(list_sysctl_load_files)
+
+    declare -A conflict_keys_by_real=()
+    declare -A conflict_display_by_real=()
+    declare -A conflict_dir_by_real=()
+    declare -A conflict_scope_by_real=()
+    declare -A conflict_override_by_real=()
+    declare -A conflict_detail_by_key=()
+    declare -A key_count_other=()
+    declare -A key_seen_in_file=()
+    local -a conflict_real_order=()
+    local -a all_conflict_keys=()
+    declare -A conflict_key_seen=()
+    local -a focus_dups=()
+    local has_override=0
+    local found_any=0
+
+    # 先计算 target 在字典序中的相对位置
+    local sort_cmp_after=0
+    local k v ln
+    for entry in "${load_entries[@]}"; do
+        IFS='|' read -r scope disp real_p bn <<<"$entry"
+        if [[ "$real_p" == "$target_real" ]]; then
+            target_seen=1
+            continue
+        fi
+        # 跳过非 /etc/sysctl.d 内的只读系统默认文件？不跳过，但不可直接改系统目录，仅报告
+        local is_override=0
+        if [[ "$scope" == "main-legacy" ]]; then
+            is_override=1
+        else
+            local LC_ALL=C
+            if [[ "$bn" > "$SYSCTL_TARGET_NAME" ]]; then
+                is_override=1
+            fi
+        fi
+
+        local is_etc_editable=0
+        if [[ "$real_p" == "$SYSCTL_DIR"/* || ( -n "$main_real" && "$real_p" == "$main_real" ) ]]; then
+            is_etc_editable=1
+        fi
+
+        while IFS=$'\t' read -r k v ln; do
+            [[ -n "$k" ]] || continue
+            key_seen_in_file["$k"]="${key_seen_in_file[$k]:-}${key_seen_in_file[$k]:+$'\n'}${disp}:${ln} = ${v}"
+            key_count_other["$k"]=$(( ${key_count_other[$k]:-0} + 1 ))
+
+            local report_this=0
+            if [[ -n "${is_managed_key[$k]:-}" ]]; then
+                report_this=1
+            elif is_focus_sysctl_key "$k" && (( ${key_count_other[$k]} > 1 )); then
+                report_this=1
+            fi
+
+            if (( report_this )); then
+                found_any=1
+                local tag="[将被我方覆盖]"
+                if (( is_override )); then
+                    tag="[会覆盖我方!]"
+                    has_override=1
+                fi
+                if [[ "$scope" == "main-legacy" ]]; then
+                    tag="[旧版procps可能最后覆盖!]"
+                    has_override=1
+                fi
+                conflict_detail_by_key["$k"]="${conflict_detail_by_key[$k]:-}${conflict_detail_by_key[$k]:+$'\n'}    ${tag} ${disp}:${ln} = ${v}"
+                if [[ -z "${conflict_key_seen[$k]:-}" ]]; then
+                    conflict_key_seen["$k"]=1
+                    all_conflict_keys+=("$k")
+                fi
+
+                if (( is_etc_editable )); then
+                    if [[ -z "${conflict_display_by_real[$real_p]:-}" ]]; then
+                        conflict_real_order+=("$real_p")
+                        conflict_display_by_real["$real_p"]="$disp"
+                        conflict_scope_by_real["$real_p"]="$scope"
+                        conflict_dir_by_real["$real_p"]=""
+                        # 记录它在 /etc/sysctl.d/ 内的原始路径（如果是软链接则保留）
+                        if [[ "$disp" == "${SYSCTL_DIR}/"* ]]; then
+                            conflict_dir_by_real["$real_p"]="${disp%% (*}"
+                        fi
+                    fi
+                    conflict_override_by_real["$real_p"]=$(( ${conflict_override_by_real[$real_p]:-0} | is_override ))
+                    conflict_keys_by_real["$real_p"]="${conflict_keys_by_real[$real_p]:-}${conflict_keys_by_real[$real_p]:+$'\n'}${k}"
+                fi
+            fi
+        done < <(parse_sysctl_file_entries "$real_p")
+    done
+
+    # 再补充检查未出现在 target 但重复出现的重点键
+    local fk
+    for fk in "${SYSCTL_FOCUS_KEYS[@]}"; do
+        if [[ -z "${conflict_key_seen[$fk]:-}" ]] && (( ${key_count_other[$fk]:-0} > 1 )); then
+            focus_dups+=("$fk")
+            found_any=1
+            conflict_key_seen["$fk"]=1
+            all_conflict_keys+=("$fk")
+            conflict_detail_by_key["$fk"]=$(printf '%s' "${key_seen_in_file[$fk]}" | sed 's/^/    [重复定义] /')
+        fi
+    done
+
+    if (( ! found_any )); then
+        log_ok "sysctl 冲突扫描: 未发现与 ${SYSCTL_TARGET} 或重点键冲突的其他配置。"
+        return 0
+    fi
+
+    echo ""
+    log_warn "检测到以下 sysctl 重复/冲突键（单一真源: ${SYSCTL_TARGET}）："
+    local ck
+    for ck in "${all_conflict_keys[@]}"; do
+        local ftag=""
+        is_focus_sysctl_key "$ck" && ftag=" ${YELLOW}[重点]${NC}"
+        echo -e "  • ${BOLD}${ck}${NC}${ftag}"
+        printf '%s\n' "${conflict_detail_by_key[$ck]}"
+    done
+    echo ""
+
+    if (( ${#conflict_real_order[@]} == 0 )); then
+        log_info "冲突来源均为系统只读目录，不自动修改。"
+        return 0
+    fi
+
+    local effective_action="$action"
+    if [[ "$effective_action" == "ask" ]]; then
+        if ( : < /dev/tty ) 2>/dev/null || [[ -t 0 ]]; then
+            echo "请选择对上述用户/第三方冲突文件的处理方式："
+            echo "  [1] 仅报告，保留原文件不动（默认，最安全）"
+            echo "  [2] 备份至 ${SYSCTL_BACKUP_ROOT}/ 后，仅注释冲突键（保留文件内其他规则）"
+            echo "  [3] 备份并迁出冲突的 ${SYSCTL_DIR}/*.conf（${SYSCTL_CONF_MAIN} 仅注释冲突键）"
+            local ans=""
+            prompt_read "请选择 [1-3，回车默认 1]: " ans
+            case "${ans:-1}" in
+                2) effective_action="comment" ;;
+                3) effective_action="archive" ;;
+                *) effective_action="report" ;;
+            esac
+        else
+            effective_action="report"
+        fi
+    fi
+
+    case "$effective_action" in
+        report)
+            if (( has_override )); then
+                log_warn "已按默认保守策略保留用户文件未修改。注意：存在优先级高于 ${SYSCTL_TARGET_NAME} 的冲突项，重启后可能覆盖预期值！如需处理请加 --conflict-action comment 或 archive。"
+            else
+                log_info "已按默认保守策略保留用户文件未修改（当前未发现优先级更高的覆盖项；可用 --conflict-action comment 或 archive 清理）。"
+            fi
+            return 0
+            ;;
+        comment)
+            local bak_dir="${SYSCTL_BACKUP_ROOT}/sysctl-conflicts-$(date +%Y%m%d-%H%M%S)"
+            local rf
+            for rf in "${conflict_real_order[@]}"; do
+                if comment_keys_in_file "$rf" "$bak_dir" "${conflict_keys_by_real[$rf]}"; then
+                    log_ok "已备份并注释冲突键: ${conflict_display_by_real[$rf]}"
+                fi
+            done
+            ;;
+        archive)
+            local bak_dir="${SYSCTL_BACKUP_ROOT}/sysctl-conflicts-$(date +%Y%m%d-%H%M%S)"
+            mkdir -p "$bak_dir"
+            chmod 0700 "$bak_dir" 2>/dev/null || true
+            local rf orig_dir_path dest
+            for rf in "${conflict_real_order[@]}"; do
+                if [[ -n "$main_real" && "$rf" == "$main_real" ]]; then
+                    # 绝不迁走 /etc/sysctl.conf 本体（避免破坏系统结构与 99-sysctl.conf 软链接），改为备份后仅注释冲突键
+                    if comment_keys_in_file "$rf" "$bak_dir" "${conflict_keys_by_real[$rf]}"; then
+                        log_ok "已备份并仅注释 ${SYSCTL_CONF_MAIN} 中的冲突键（保留文件与软链接）"
+                    fi
+                else
+                    orig_dir_path="${conflict_dir_by_real[$rf]:-$rf}"
+                    dest=$(make_unique_dest "$bak_dir" "$(basename "$orig_dir_path")")
+                    if mv -- "$orig_dir_path" "$dest" 2>/dev/null; then
+                        log_ok "已迁出冲突文件: ${orig_dir_path} -> ${dest}"
+                    else
+                        log_warn "迁出失败: ${orig_dir_path}，请手动检查。"
+                    fi
+                fi
+            done
+            ;;
+    esac
+}
+
+# 原子且幂等地写入单一真源 sysctl 文件
+write_sysctl_single_source() {
+    local content="$1"
+    if [[ -L "$SYSCTL_TARGET" ]]; then
+        log_err "拒绝写入软链接目标 ${SYSCTL_TARGET}，请先人工检查。"
+        return 1
+    fi
+
+    mkdir -p "$SYSCTL_DIR" "$SYSCTL_BACKUP_ROOT"
+    local tmp_new
+    tmp_new=$(mktemp "${SYSCTL_BACKUP_ROOT}/.sysctl-new.XXXXXX")
+    printf '%s\n' "$content" > "$tmp_new"
+
+    # 校验生成内容内部无重复键
+    local internal_dups
+    internal_dups=$(parse_sysctl_file_entries "$tmp_new" | cut -f1 | sort | uniq -d)
+    if [[ -n "$internal_dups" ]]; then
+        rm -f -- "$tmp_new"
+        log_err "生成的 ${SYSCTL_TARGET} 存在内部重复键: ${internal_dups}"
+        return 1
+    fi
+
+    if [[ -f "$SYSCTL_TARGET" ]] && cmp -s "$tmp_new" "$SYSCTL_TARGET"; then
+        rm -f -- "$tmp_new"
+        log_ok "单一真源 ${SYSCTL_TARGET} 已是最新状态（幂等跳过，未产生重复备份）。"
+        return 0
+    fi
+
+    if [[ -f "$SYSCTL_TARGET" ]]; then
+        local prev_bak_dir="${SYSCTL_BACKUP_ROOT}/previous-$(date +%Y%m%d-%H%M%S)"
+        mkdir -p "$prev_bak_dir"
+        chmod 0700 "$prev_bak_dir" 2>/dev/null || true
+        backup_sysctl_file_once "$SYSCTL_TARGET" "$prev_bak_dir" "$SYSCTL_TARGET_NAME"
+    fi
+
+    chmod 0644 "$tmp_new" 2>/dev/null || true
+    if cat "$tmp_new" > "$SYSCTL_TARGET" 2>/dev/null; then
+        chmod 0644 "$SYSCTL_TARGET" 2>/dev/null || true
+        rm -f -- "$tmp_new"
+        log_ok "已更新单一真源 sysctl 文件: ${SYSCTL_TARGET}"
+        return 0
+    fi
+    rm -f -- "$tmp_new"
+    log_err "写入 ${SYSCTL_TARGET} 失败。"
+    return 1
+}
+
+# 只读审计 3x-ui / Xray sockopt.tcpUserTimeout 是否可能与内核 keepalive 叠加假死
+check_xray_sockopt_stacking() {
+    local ka_time="${1:-$TCP_KA_TIME}"
+    local ka_intvl="${2:-$TCP_KA_INTVL}"
+    local ka_probes="${3:-$TCP_KA_PROBES}"
+    local xui_db
+    xui_db=$(find_xui_db 2>/dev/null || true)
+    [[ -n "$xui_db" ]] || return 0
+    command -v python3 >/dev/null 2>&1 || return 0
+
+    python3 - "$xui_db" "$ka_time" "$ka_intvl" "$ka_probes" <<'PY' 2>/dev/null || true
+import json, sqlite3, sys
+
+db_path, ka_time, ka_intvl, ka_probes = sys.argv[1], int(sys.argv[2]), int(sys.argv[3]), int(sys.argv[4])
+probe_win_ms = ka_intvl * ka_probes * 1000
+findings = []
+
+def scan_sockopt(obj, label):
+    if isinstance(obj, dict):
+        so = obj.get("sockopt")
+        if isinstance(so, dict):
+            uto = so.get("tcpUserTimeout")
+            kid = so.get("tcpKeepAliveIdle")
+            kiv = so.get("tcpKeepAliveInterval")
+            if uto not in (None, 0, "0"):
+                findings.append((label, uto, kid, kiv))
+        for k, v in obj.items():
+            if k in ("outbounds", "inbounds", "streamSettings"):
+                scan_sockopt(v, f"{label}.{k}")
+    elif isinstance(obj, list):
+        for idx, item in enumerate(obj):
+            tag = item.get("tag", idx) if isinstance(item, dict) else idx
+            scan_sockopt(item, f"{label}[{tag}]")
+
+conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+row = conn.execute("SELECT value FROM settings WHERE key='xrayTemplateConfig'").fetchone()
+if row and row[0]:
+    try:
+        scan_sockopt(json.loads(row[0]), "template")
+    except Exception:
+        pass
+try:
+    for r_id, tag, ss in conn.execute("SELECT id, tag, stream_settings FROM inbounds").fetchall():
+        if ss:
+            try:
+                scan_sockopt(json.loads(ss), f"inbound({tag or r_id})")
+            except Exception:
+                pass
+except Exception:
+    pass
+conn.close()
+
+for label, uto, kid, kiv in findings:
+    try:
+        uto_ms = int(uto)
+    except Exception:
+        uto_ms = -1
+    warn = ""
+    if 0 < uto_ms <= probe_win_ms or (ka_time <= 30 and uto_ms > 0):
+        warn = f" [风险: tcpUserTimeout={uto_ms}ms 与内核 keepalive {ka_time}/{ka_intvl}/{ka_probes} (探测窗{probe_win_ms}ms) 叠加，抖动时易提前掐断造成假死！]"
+    print(f"   • Xray sockopt 检出      : {label} tcpUserTimeout={uto}, tcpKeepAliveIdle={kid}, tcpKeepAliveInterval={kiv}{warn}")
+PY
+}
+
+# ==============================================================================
+# 核心审计命令: --check-sysctl（最终生效值 vs 预期值 + 最后写入文件路径）
+# ==============================================================================
+check_sysctl_sources() {
+    local override_ka="${1:-}"
+    local state_loaded=0
+    if [[ -r "$STATE_FILE" ]]; then
+        load_state
+        state_loaded=1
+    else
+        # 无状态文件时按本机内存非交互估算预期基线（不写任何文件）
+        local mem_mb
+        mem_mb=$(awk '/^MemTotal:/ {print int($2/1024)}' /proc/meminfo 2>/dev/null || echo 1024)
+        BW_MBPS=500
+        RTT_MS=160
+        CONN_TIER=1
+        local target_bytes=$(( BW_MBPS * RTT_MS * 125 * 5 / 2 ))
+        if (( target_bytes <= 2097152 )); then TCP_MAX_BUF=2097152
+        elif (( target_bytes <= 4194304 )); then TCP_MAX_BUF=4194304
+        elif (( target_bytes <= 8388608 )); then TCP_MAX_BUF=8388608
+        elif (( target_bytes <= 12582912 )); then TCP_MAX_BUF=12582912
+        elif (( target_bytes <= 16777216 )); then TCP_MAX_BUF=16777216
+        elif (( target_bytes <= 25165824 )); then TCP_MAX_BUF=25165824
+        else TCP_MAX_BUF=33554432; fi
+        TCP_ADV_WIN_SCALE=2
+        if (( mem_mb <= 600 )); then
+            TCP_DEF_BUF=16384; BACKLOG_LIMIT=2048; CONNTRACK_MAX=32768; NOFILE_LIMIT=65535
+            (( TCP_MAX_BUF > 4194304 )) && TCP_MAX_BUF=4194304
+            TCP_MEM_PAGES="8192 16384 32768"; TCP_NOTSENT_LOWAT=16384
+        elif (( mem_mb <= 1500 )); then
+            TCP_DEF_BUF=32768; BACKLOG_LIMIT=4096; CONNTRACK_MAX=65536; NOFILE_LIMIT=65535
+            (( TCP_MAX_BUF > 12582912 )) && TCP_MAX_BUF=12582912
+            TCP_MEM_PAGES="20480 40960 71680"; TCP_NOTSENT_LOWAT=32768
+        else
+            TCP_DEF_BUF=65536; BACKLOG_LIMIT=16384; CONNTRACK_MAX=262144; NOFILE_LIMIT=1048576
+            TCP_NOTSENT_LOWAT=65536
+            local mem_high=$(( mem_mb * 1024 / 4 / 4 ))
+            TCP_MEM_PAGES="$((mem_high / 4)) $((mem_high / 2)) ${mem_high}"
+        fi
+        normalize_keepalive_profile standard
+    fi
+
+    if [[ -n "$override_ka" ]]; then
+        if ! normalize_keepalive_profile "$override_ka"; then
+            log_err "无效的 keepalive 档位: ${override_ka}（支持 standard / social / fast）"
+            return 2
+        fi
+    fi
+
+    echo ""
+    echo -e "${BOLD}${CYAN}================ sysctl 单一真源与生效值审计 (v${SCRIPT_VERSION}) ================${NC}"
+    echo -e " 单一真源目标文件 : ${SYSCTL_TARGET}"
+    echo -e " 备份归档目录     : ${SYSCTL_BACKUP_ROOT}/"
+    echo -e " 当前场景档位     : ${PROFILE_DESC} | keepalive=${KEEPALIVE_LABEL}"
+    (( state_loaded == 0 )) && log_warn "未检测到 ${STATE_FILE}，以下预期值按默认参数(500/160/1)动态推算。"
+
+    local issues=0
+
+    # 1. 检查残留 .bak / 非 .conf 备份文件
+    local -a stray_baks=()
+    local sb
+    while IFS= read -r sb; do
+        [[ -n "$sb" ]] && stray_baks+=("$sb")
+    done < <(list_stray_sysctl_baks)
+    if (( ${#stray_baks[@]} > 0 )); then
+        issues=$((issues + 1))
+        log_warn "发现 ${SYSCTL_DIR}/ 下存在 ${#stray_baks[@]} 个残留备份文件（建议运行调优归档至 ${SYSCTL_BACKUP_ROOT}/）："
+        for sb in "${stray_baks[@]}"; do
+            echo "   - ${sb}"
+        done
+    else
+        log_ok "备份隔离检查: ${SYSCTL_DIR}/ 下无残留 .bak/.old 备份文件。"
+    fi
+
+    # 2. 检查旧版 suite 覆盖文件（如 99-zzz-vps-init.conf）
+    local -a legacy_files=()
+    local lf
+    while IFS= read -r lf; do
+        [[ -n "$lf" ]] && legacy_files+=("$lf")
+    done < <(list_legacy_managed_sysctl)
+    if (( ${#legacy_files[@]} > 0 )); then
+        issues=$((issues + 1))
+        log_warn "发现旧版套件生成的额外 sysctl 文件（可能导致 z 前缀覆盖链，重跑调优将自动迁移归档）："
+        for lf in "${legacy_files[@]}"; do
+            echo "   - ${lf}"
+        done
+    else
+        log_ok "覆盖链检查: 未发现旧版 z 前缀或多余套件 sysctl 文件。"
+    fi
+
+    # 3. 构造预期键值表（有序）
+    local -a expected_keys=(
+        "vm.swappiness"
+        "fs.file-max"
+        "net.core.default_qdisc"
+        "net.ipv4.tcp_congestion_control"
+        "net.ipv4.tcp_slow_start_after_idle"
+        "net.ipv4.tcp_no_metrics_save"
+        "net.ipv4.tcp_frto"
+        "net.ipv4.tcp_reordering"
+        "net.ipv4.tcp_mtu_probing"
+        "net.ipv4.tcp_base_mss"
+        "net.ipv4.tcp_fastopen"
+        "net.ipv4.tcp_adv_win_scale"
+        "net.ipv4.tcp_moderate_rcvbuf"
+        "net.ipv4.tcp_window_scaling"
+        "net.ipv4.tcp_sack"
+        "net.ipv4.tcp_dsack"
+        "net.core.rmem_max"
+        "net.core.wmem_max"
+        "net.core.rmem_default"
+        "net.core.wmem_default"
+        "net.ipv4.tcp_rmem"
+        "net.ipv4.tcp_wmem"
+        "net.ipv4.tcp_mem"
+        "net.ipv4.udp_rmem_min"
+        "net.ipv4.udp_wmem_min"
+        "net.ipv4.tcp_notsent_lowat"
+        "net.ipv4.tcp_tw_reuse"
+        "net.ipv4.tcp_fin_timeout"
+        "net.ipv4.tcp_retries2"
+        "net.ipv4.tcp_syn_retries"
+        "net.ipv4.tcp_synack_retries"
+        "net.ipv4.tcp_orphan_retries"
+        "net.ipv4.tcp_keepalive_time"
+        "net.ipv4.tcp_keepalive_intvl"
+        "net.ipv4.tcp_keepalive_probes"
+        "net.ipv4.ip_local_port_range"
+        "net.core.netdev_max_backlog"
+        "net.core.somaxconn"
+        "net.ipv4.tcp_max_syn_backlog"
+        "net.core.rps_sock_flow_entries"
+        "net.ipv6.conf.all.disable_ipv6"
+        "net.ipv6.conf.default.disable_ipv6"
+        "net.ipv6.conf.lo.disable_ipv6"
+    )
+    local ipv6_exp=$(( ${IPV6_ENABLED:-0} == 1 ? 0 : 1 ))
+    declare -A expected_val=(
+        ["vm.swappiness"]="10"
+        ["fs.file-max"]="${NOFILE_LIMIT}"
+        ["net.core.default_qdisc"]="fq"
+        ["net.ipv4.tcp_congestion_control"]="${CC_ALGO:-bbr}"
+        ["net.ipv4.tcp_slow_start_after_idle"]="0"
+        ["net.ipv4.tcp_no_metrics_save"]="1"
+        ["net.ipv4.tcp_frto"]="2"
+        ["net.ipv4.tcp_reordering"]="6"
+        ["net.ipv4.tcp_mtu_probing"]="1"
+        ["net.ipv4.tcp_base_mss"]="1024"
+        ["net.ipv4.tcp_fastopen"]="2"
+        ["net.ipv4.tcp_adv_win_scale"]="${TCP_ADV_WIN_SCALE}"
+        ["net.ipv4.tcp_moderate_rcvbuf"]="1"
+        ["net.ipv4.tcp_window_scaling"]="1"
+        ["net.ipv4.tcp_sack"]="1"
+        ["net.ipv4.tcp_dsack"]="1"
+        ["net.core.rmem_max"]="${TCP_MAX_BUF}"
+        ["net.core.wmem_max"]="${TCP_MAX_BUF}"
+        ["net.core.rmem_default"]="262144"
+        ["net.core.wmem_default"]="262144"
+        ["net.ipv4.tcp_rmem"]="4096 ${TCP_DEF_BUF} ${TCP_MAX_BUF}"
+        ["net.ipv4.tcp_wmem"]="4096 ${TCP_DEF_BUF} ${TCP_MAX_BUF}"
+        ["net.ipv4.tcp_mem"]="${TCP_MEM_PAGES}"
+        ["net.ipv4.udp_rmem_min"]="16384"
+        ["net.ipv4.udp_wmem_min"]="16384"
+        ["net.ipv4.tcp_notsent_lowat"]="${TCP_NOTSENT_LOWAT}"
+        ["net.ipv4.tcp_tw_reuse"]="1"
+        ["net.ipv4.tcp_fin_timeout"]="15"
+        ["net.ipv4.tcp_retries2"]="10"
+        ["net.ipv4.tcp_syn_retries"]="3"
+        ["net.ipv4.tcp_synack_retries"]="3"
+        ["net.ipv4.tcp_orphan_retries"]="1"
+        ["net.ipv4.tcp_keepalive_time"]="${TCP_KA_TIME}"
+        ["net.ipv4.tcp_keepalive_intvl"]="${TCP_KA_INTVL}"
+        ["net.ipv4.tcp_keepalive_probes"]="${TCP_KA_PROBES}"
+        ["net.ipv4.ip_local_port_range"]="10240 65535"
+        ["net.core.netdev_max_backlog"]="${BACKLOG_LIMIT}"
+        ["net.core.somaxconn"]="${BACKLOG_LIMIT}"
+        ["net.ipv4.tcp_max_syn_backlog"]="${BACKLOG_LIMIT}"
+        ["net.core.rps_sock_flow_entries"]="32768"
+        ["net.ipv6.conf.all.disable_ipv6"]="${ipv6_exp}"
+        ["net.ipv6.conf.default.disable_ipv6"]="${ipv6_exp}"
+        ["net.ipv6.conf.lo.disable_ipv6"]="${ipv6_exp}"
+    )
+    if [[ -e /proc/sys/net/netfilter/nf_conntrack_max ]]; then
+        expected_keys+=("net.netfilter.nf_conntrack_max" "net.netfilter.nf_conntrack_tcp_timeout_established")
+        expected_val["net.netfilter.nf_conntrack_max"]="${CONNTRACK_MAX}"
+        expected_val["net.netfilter.nf_conntrack_tcp_timeout_established"]="3600"
+    fi
+
+    # 4. 按加载顺序解析所有文件，追踪最后写入者与全部重复项
+    local target_real
+    target_real=$(sysctl_real_path "$SYSCTL_TARGET")
+    declare -A last_writer=()
+    declare -A last_writer_real=()
+    declare -A last_val=()
+    declare -A occ_count=()
+    declare -A occ_list=()
+    declare -A internal_dup_files=()
+    declare -A seen_this_file=()
+    local entry scope disp real_p bn k v ln
+
+    while IFS= read -r entry; do
+        [[ -n "$entry" ]] || continue
+        IFS='|' read -r scope disp real_p bn <<<"$entry"
+        seen_this_file=()
+        while IFS=$'\t' read -r k v ln; do
+            [[ -n "$k" ]] || continue
+            if [[ -n "${seen_this_file[$k]:-}" ]]; then
+                internal_dup_files["${disp}|${k}"]=$(( ${internal_dup_files["${disp}|${k}"]:-1} + 1 ))
+            fi
+            seen_this_file["$k"]=1
+            occ_count["$k"]=$(( ${occ_count[$k]:-0} + 1 ))
+            occ_list["$k"]="${occ_list[$k]:-}${occ_list[$k]:+$'\n'}      - ${disp}:${ln} = ${v}"
+            last_writer["$k"]="${disp}:${ln}"
+            last_writer_real["$k"]="$real_p"
+            last_val["$k"]="$v"
+        done < <(parse_sysctl_file_entries "$real_p")
+    done < <(list_sysctl_load_files)
+
+    # 5. 输出文件内重复键
+    if (( ${#internal_dup_files[@]} > 0 )); then
+        issues=$((issues + 1))
+        log_warn "发现单文件内部重复键："
+        local dup_id
+        for dup_id in "${!internal_dup_files[@]}"; do
+            echo "   - ${dup_id%|*} 中 ${dup_id#*|} 出现 ${internal_dup_files[$dup_id]} 次"
+        done
+    fi
+
+    # 6. 输出跨文件重复/冲突键（重点关注 tcp_keepalive_*、tcp_fastopen、nf_conntrack_tcp_timeout_established、ip_local_port_range）
+    local dup_found=0
+    local -a inspect_keys=("${expected_keys[@]}")
+    local fk already
+    for fk in "${SYSCTL_FOCUS_KEYS[@]}"; do
+        already=0
+        for k in "${inspect_keys[@]}"; do
+            [[ "$k" == "$fk" ]] && { already=1; break; }
+        done
+        (( already )) || inspect_keys+=("$fk")
+    done
+
+    for k in "${inspect_keys[@]}"; do
+        if (( ${occ_count[$k]:-0} > 1 )); then
+            if (( ! dup_found )); then
+                echo ""
+                log_warn "发现跨文件重复/覆盖键（按加载顺序排列，最后一条生效）："
+                dup_found=1
+            fi
+            local ftag=""
+            is_focus_sysctl_key "$k" && ftag=" ${YELLOW}[重点]${NC}"
+            echo -e "  • ${BOLD}${k}${NC}${ftag} (共 ${occ_count[$k]} 处，最后写入: ${last_writer[$k]})"
+            printf '%s\n' "${occ_list[$k]}"
+            if [[ "${last_writer_real[$k]:-}" != "$target_real" ]]; then
+                issues=$((issues + 1))
+            fi
+        fi
+    done
+    (( ! dup_found )) && log_ok "跨文件冲突检查: 未发现受管键或重点键存在多处定义。"
+
+    # 7. 输出“最终生效值 vs 预期值”及“最后写入文件路径”
+    echo ""
+    echo -e "${BOLD}--- 最终生效值 vs 预期值 (含最后写入文件) ---${NC}"
+    if [[ ! -f "$SYSCTL_TARGET" ]]; then
+        issues=$((issues + 1))
+        log_warn "尚未生成单一真源 ${SYSCTL_TARGET}。"
+    fi
+
+    local key live exp lw lw_real status_tag
+    for key in "${expected_keys[@]}"; do
+        exp="${expected_val[$key]}"
+        lw="${last_writer[$key]:-(未在配置中找到)}"
+        lw_real="${last_writer_real[$key]:-}"
+        if live=$(sysctl -n "$key" 2>/dev/null); then
+            live=$(printf '%s' "$live" | tr -s '[:space:]' ' ' | sed 's/^ //;s/ $//')
+        else
+            live="(内核未暴露)"
+        fi
+
+        if [[ "$live" == "(内核未暴露)" ]]; then
+            status_tag="${YELLOW}[SKIP]${NC}"
+        elif [[ "$live" == "$exp" && "$lw_real" == "$target_real" ]]; then
+            status_tag="${GREEN}[PASS]${NC}"
+        elif [[ "$live" == "$exp" && "$lw_real" != "$target_real" ]]; then
+            status_tag="${YELLOW}[OVRD]${NC}"
+            issues=$((issues + 1))
+        else
+            status_tag="${RED}[DIFF]${NC}"
+            issues=$((issues + 1))
+        fi
+
+        printf '  %b %-48s | 实际=%-22s | 预期=%-22s | 最后写入=%s\n' \
+            "$status_tag" "$key" "$live" "$exp" "$lw"
+    done
+
+    # 若 nf_conntrack 未加载，仍检查是否有重点键残留在配置文件中
+    if [[ ! -e /proc/sys/net/netfilter/nf_conntrack_max ]]; then
+        local nf_key="net.netfilter.nf_conntrack_tcp_timeout_established"
+        if (( ${occ_count[$nf_key]:-0} > 0 )); then
+            echo -e "  ${YELLOW}[INFO]${NC} ${nf_key} (内核未加载 nf_conntrack) 存在配置: 最后写入=${last_writer[$nf_key]} (值=${last_val[$nf_key]})"
+        fi
+    fi
+
+    # 8. 检查 3x-ui/Xray 出站 sockopt.tcpUserTimeout 与 Keepalive 叠加风险
+    local xui_so_out
+    xui_so_out=$(check_xray_sockopt_stacking "$TCP_KA_TIME" "$TCP_KA_INTVL" "$TCP_KA_PROBES")
+    if [[ -n "$xui_so_out" ]]; then
+        echo ""
+        echo -e "${BOLD}--- Xray sockopt.tcpUserTimeout 联动检查 ---${NC}"
+        printf '%s\n' "$xui_so_out"
+        [[ "$xui_so_out" == *"[风险:"* ]] && issues=$((issues + 1))
+    fi
+
+    echo ""
+    if (( issues == 0 )); then
+        log_ok "sysctl 单一真源审计通过：无覆盖冲突、无残留备份、全部生效值与预期一致。"
+        echo -e "${BOLD}=======================================================================${NC}"
+        return 0
+    else
+        log_warn "sysctl 单一真源审计发现 ${issues} 项需关注问题（上方标 [DIFF]/[OVRD]/[WARN]）。"
+        echo -e "${BOLD}=======================================================================${NC}"
+        return 1
     fi
 }
 
@@ -440,6 +1458,7 @@ configure_adaptive_network() {
     local IN_RTT="${2:-}"
     local IN_TIER="${3:-}"
     local IN_FQ="${4:-}"
+    local IN_KA="${5:-${CLI_KEEPALIVE_PROFILE:-}}"
 
     local MEM_TOTAL_MB CPU_CORES
     MEM_TOTAL_MB=$(awk '/^MemTotal:/ {print int($2/1024)}' /proc/meminfo 2>/dev/null || echo 1024)
@@ -447,6 +1466,7 @@ configure_adaptive_network() {
 
     if [[ -z "$IN_BW" || -z "$IN_RTT" || -z "$IN_TIER" ]]; then
         if ( : < /dev/tty ) 2>/dev/null || [[ -t 0 ]]; then
+            INTERACTIVE_RUN=1
             echo ""
             echo "============================================================"
             echo " 本机硬件检测: ${CPU_CORES} 核 CPU | ${MEM_TOTAL_MB} MB 内存"
@@ -503,8 +1523,27 @@ configure_adaptive_network() {
                     log_warn "无效输入，请输入 smart、auto、off 或正整数 Mbps。"
                 done
             fi
+            if [[ -z "$IN_KA" ]]; then
+                echo " 5. TCP Keepalive 长连接保活档位 (保留 BBR + fq 基线):"
+                echo "    [standard] 90/10/3  常规均衡 / Emby 追剧 [默认]"
+                echo "    [social]   30/10/3  长连接 / 社交稳态 (Kakao / TG / LINE 推荐)"
+                echo "    [fast]     20/5/3   超短 NAT 极速保活 (注意勿与 sockopt.tcpUserTimeout 叠加)"
+                while true; do
+                    prompt_read " 请输入 [standard/social/fast，回车默认 standard]: " IN_KA
+                    [[ -z "$IN_KA" ]] && IN_KA="standard"
+                    if normalize_keepalive_profile "$IN_KA"; then
+                        break
+                    fi
+                    log_warn "无效输入，请输入 standard、social 或 fast。"
+                done
+            fi
             echo "============================================================"
         fi
+    fi
+
+    if ! normalize_keepalive_profile "${IN_KA:-standard}"; then
+        log_warn "未识别的 keepalive 档位 '${IN_KA}'，回退为 standard (90/10/3)。"
+        normalize_keepalive_profile standard
     fi
 
     BW_MBPS="${IN_BW:-500}"
@@ -640,7 +1679,7 @@ configure_adaptive_network() {
     local fq_desc="关闭"
     (( FQ_MAXRATE_MBIT > 0 )) && fq_desc="${FQ_MAXRATE_MBIT}Mbit (${FQ_MAXRATE_ARG})"
 
-    log_ok "匹配方案: ${PROFILE_DESC} | 带宽: ${BW_MBPS}Mbps | 延迟: ${RTT_MS}ms (并发档位: ${CONN_TIER})"
+    log_ok "匹配方案: ${PROFILE_DESC} | 带宽: ${BW_MBPS}Mbps | 延迟: ${RTT_MS}ms (并发档位: ${CONN_TIER}) | Keepalive: ${KEEPALIVE_LABEL}"
     log_ok "缓冲参数: TCP初始=$((TCP_DEF_BUF/1024))KB, TCP上限=$((TCP_MAX_BUF/1048576))MB, notsent=$((TCP_NOTSENT_LOWAT/1024))KB, initcwnd=${INIT_CWND}, fq封顶=${fq_desc}, x-ui内存限制=${XUI_GOMEMLIMIT}"
 }
 
@@ -677,13 +1716,16 @@ net.ipv6.conf.default.disable_ipv6 = 0
 net.ipv6.conf.lo.disable_ipv6 = 0"
     fi
 
-    clean_conflicting_sysctl
+    # 归档 /etc/sysctl.d/ 残留 .bak 文件与旧版套件覆盖文件（消除 z 前缀覆盖链）
+    archive_stray_sysctl_baks
+    migrate_legacy_managed_sysctl
+
     modprobe tcp_bbr 2>/dev/null || true
 
-    local cc_algo="bbr"
+    CC_ALGO="bbr"
     if ! sysctl -n net.ipv4.tcp_available_congestion_control 2>/dev/null | grep -qw bbr; then
-        cc_algo=$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null || echo "cubic")
-        log_warn "当前内核未暴露 tcp_bbr 模块，暂保留 ${cc_algo}；建议升级至 4.9+ 内核以启用 BBR。"
+        CC_ALGO=$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null || echo "cubic")
+        log_warn "当前内核未暴露 tcp_bbr 模块，暂保留 ${CC_ALGO}；建议升级至 4.9+ 内核以启用 BBR。"
     fi
 
     if [[ -f /etc/modules-load.d/nf_conntrack.conf ]]; then
@@ -698,58 +1740,31 @@ net.ipv6.conf.lo.disable_ipv6 = 0"
 net.netfilter.nf_conntrack_tcp_timeout_established = 3600"
     fi
 
-    cat << EOF > "$SYSCTL_TARGET"
-# Managed by vps-init-suite init.sh v${SCRIPT_VERSION}
-# Profile: ${PROFILE_DESC} (${BW_MBPS}Mbps / ${RTT_MS}ms / tier=${CONN_TIER} / initcwnd=${INIT_CWND} / fq_maxrate=${FQ_MAXRATE_MBIT}mbit)
-vm.swappiness = 10
-fs.file-max = ${NOFILE_LIMIT}
-net.core.default_qdisc = fq
-net.ipv4.tcp_congestion_control = ${cc_algo}
-net.ipv4.tcp_slow_start_after_idle = 0
-net.ipv4.tcp_no_metrics_save = 1
-net.ipv4.tcp_frto = 2
-net.ipv4.tcp_reordering = 6
-net.ipv4.tcp_mtu_probing = 1
-net.ipv4.tcp_base_mss = 1024
-net.ipv4.tcp_fastopen = 2
-net.ipv4.tcp_adv_win_scale = ${TCP_ADV_WIN_SCALE}
-net.ipv4.tcp_moderate_rcvbuf = 1
-net.ipv4.tcp_window_scaling = 1
-net.ipv4.tcp_sack = 1
-net.ipv4.tcp_dsack = 1
+    local sysctl_content managed_keys_nl conflict_action
+    sysctl_content=$(render_sysctl_content "$disable_ipv6_block" "$conntrack_block")
+    managed_keys_nl=$(printf '%s\n' "$sysctl_content" | awk '
+        {
+            line = $0
+            sub(/\r$/, "", line)
+            if (line ~ /^[[:space:]]*$/ || line ~ /^[[:space:]]*[#;]/) next
+            eq = index(line, "=")
+            if (eq == 0) next
+            k = substr(line, 1, eq - 1)
+            gsub(/^[[:space:]]+|[[:space:]]+$/, "", k)
+            if (k != "") print k
+        }
+    ')
 
-# 自适应 TCP 缓冲 + 256KB UDP/QUIC 默认缓冲 (多图/HTTP3/4K视频加速)
-net.core.rmem_max = ${TCP_MAX_BUF}
-net.core.wmem_max = ${TCP_MAX_BUF}
-net.core.rmem_default = 262144
-net.core.wmem_default = 262144
-net.ipv4.tcp_rmem = 4096 ${TCP_DEF_BUF} ${TCP_MAX_BUF}
-net.ipv4.tcp_wmem = 4096 ${TCP_DEF_BUF} ${TCP_MAX_BUF}
-net.ipv4.tcp_mem = ${TCP_MEM_PAGES}
-net.ipv4.udp_rmem_min = 16384
-net.ipv4.udp_wmem_min = 16384
-net.ipv4.tcp_notsent_lowat = ${TCP_NOTSENT_LOWAT}
+    if [[ -n "$CLI_CONFLICT_ACTION" ]]; then
+        conflict_action="$CLI_CONFLICT_ACTION"
+    elif (( INTERACTIVE_RUN )); then
+        conflict_action="ask"
+    else
+        conflict_action="report"
+    fi
 
-# 高并发连接复用与弱网保活 (90s Keepalive 专治 Emby 暂停续播 NAT 假死)
-net.ipv4.tcp_tw_reuse = 1
-net.ipv4.tcp_fin_timeout = 15
-net.ipv4.tcp_retries2 = 10
-net.ipv4.tcp_syn_retries = 3
-net.ipv4.tcp_synack_retries = 3
-net.ipv4.tcp_orphan_retries = 1
-net.ipv4.tcp_keepalive_time = 90
-net.ipv4.tcp_keepalive_intvl = 10
-net.ipv4.tcp_keepalive_probes = 3
-net.ipv4.ip_local_port_range = 10240 65535
-net.core.netdev_max_backlog = ${BACKLOG_LIMIT}
-net.core.somaxconn = ${BACKLOG_LIMIT}
-net.ipv4.tcp_max_syn_backlog = ${BACKLOG_LIMIT}
-net.core.rps_sock_flow_entries = 32768
-
-# IPv6 防假死策略
-${disable_ipv6_block}
-${conntrack_block}
-EOF
+    scan_and_handle_sysctl_conflicts "$conflict_action" "$managed_keys_nl"
+    write_sysctl_single_source "$sysctl_content"
 
     # 4. 文件描述符 (FD) 上限
     mkdir -p /etc/security/limits.d /etc/systemd/system.conf.d
@@ -823,8 +1838,8 @@ EOF
     configure_smart_dns
     save_state
 
+    # 仅执行 sysctl --system，确保单一真源状态与重启后完全一致（不再用 sysctl -p 掩盖高优先级冲突）
     sysctl --system >/dev/null 2>&1 || true
-    sysctl -p "$SYSCTL_TARGET" >/dev/null 2>&1 || true
 
     configure_runtime_net_rules
 
@@ -849,7 +1864,7 @@ verify_optimization() {
     echo ""
     echo -e "${BOLD}${CYAN}==================== VPS 调优状态自检报告 (v${SCRIPT_VERSION}) ====================${NC}"
 
-    local cc idle no_metrics frto rmem def_buf tcp_mem_raw tcp_mem_norm udp_def cur_cwnd cur_lowat cur_syn cur_retries2 cur_ka
+    local cc idle no_metrics frto rmem def_buf tcp_mem_raw tcp_mem_norm udp_def cur_cwnd cur_lowat cur_syn cur_retries2 cur_ka cur_ka_intvl cur_ka_probes
     cc=$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null || echo "unknown")
     idle=$(sysctl -n net.ipv4.tcp_slow_start_after_idle 2>/dev/null || echo "unknown")
     no_metrics=$(sysctl -n net.ipv4.tcp_no_metrics_save 2>/dev/null || echo "unknown")
@@ -863,6 +1878,8 @@ verify_optimization() {
     cur_syn=$(sysctl -n net.ipv4.tcp_syn_retries 2>/dev/null || echo "0")
     cur_retries2=$(sysctl -n net.ipv4.tcp_retries2 2>/dev/null || echo "0")
     cur_ka=$(sysctl -n net.ipv4.tcp_keepalive_time 2>/dev/null || echo "0")
+    cur_ka_intvl=$(sysctl -n net.ipv4.tcp_keepalive_intvl 2>/dev/null || echo "0")
+    cur_ka_probes=$(sysctl -n net.ipv4.tcp_keepalive_probes 2>/dev/null || echo "0")
     cur_cwnd=$(ip -4 route show default 2>/dev/null | grep -oE 'initcwnd[[:space:]]+[0-9]+' | awk '{print $2}' | head -n1 || true)
 
     local def_dev="" qdisc_out="" fq_active=0 fq_rate_str="无单流限速" rps_info=""
@@ -901,7 +1918,7 @@ verify_optimization() {
     fi
 
     echo -e "1. 硬件规格与调优模式     : ${GREEN}[INFO] ${PROFILE_DESC} | ${cpu_cores}C / ${mem_mb}MB / ${arch} -> ${hw_tier}${NC}"
-    echo -e "   • 带宽与 RTT 设置        : ${BW_MBPS} Mbps / ${RTT_MS} ms (并发档位: ${CONN_TIER} | fq策略: ${FQ_MAXRATE_ARG:-off})"
+    echo -e "   • 带宽与 RTT 设置        : ${BW_MBPS} Mbps / ${RTT_MS} ms (并发档位: ${CONN_TIER} | fq策略: ${FQ_MAXRATE_ARG:-off} | keepalive: ${KEEPALIVE_PROFILE} ${TCP_KA_TIME}/${TCP_KA_INTVL}/${TCP_KA_PROBES})"
 
     if [[ "$cc" == "bbr" && "$idle" == "0" && "$no_metrics" == "1" && "$fq_active" -eq 1 ]]; then
         if (( ${FQ_MAXRATE_MBIT:-0} > 0 )) && ! grep -qi "maxrate" <<<"$qdisc_out"; then
@@ -915,13 +1932,13 @@ verify_optimization() {
         echo -e "2. BBR + 主网卡 fq 队列   : ${RED}[FAIL] cc=${cc}, idle=${idle}, no_metrics=${no_metrics}, fq=${fq_active}${NC}"
     fi
 
-    if [[ "$rmem" == "$TCP_MAX_BUF" && "$def_buf" == "$TCP_DEF_BUF" && "$tcp_mem_norm" == "$TCP_MEM_PAGES" && "$cur_lowat" == "$TCP_NOTSENT_LOWAT" && "$cur_syn" == "3" && "$cur_retries2" == "10" && "$cur_ka" == "90" ]]; then
-        echo -e "3. TCP 窗口与弱网保活     : ${GREEN}[PASS] 上限=${rmem_mb}MB, 初始=${def_kb}KB, notsent=${lowat_kb}KB, ka=${cur_ka}s, retries2=${cur_retries2}, UDP=${udp_kb}KB${NC}"
-        echo -e "   • 内核 tcp_mem 全局硬顶  : ${tcp_mem_norm} 页"
+    if [[ "$rmem" == "$TCP_MAX_BUF" && "$def_buf" == "$TCP_DEF_BUF" && "$tcp_mem_norm" == "$TCP_MEM_PAGES" && "$cur_lowat" == "$TCP_NOTSENT_LOWAT" && "$cur_syn" == "3" && "$cur_retries2" == "10" && "$cur_ka" == "$TCP_KA_TIME" && "$cur_ka_intvl" == "$TCP_KA_INTVL" && "$cur_ka_probes" == "$TCP_KA_PROBES" ]]; then
+        echo -e "3. TCP 窗口与弱网保活     : ${GREEN}[PASS] 上限=${rmem_mb}MB, 初始=${def_kb}KB, notsent=${lowat_kb}KB, ka=${cur_ka}/${cur_ka_intvl}/${cur_ka_probes}, retries2=${cur_retries2}, UDP=${udp_kb}KB${NC}"
+        echo -e "   • 内核 tcp_mem 全局硬顶  : ${tcp_mem_norm} 页 | 单一真源: ${SYSCTL_TARGET}"
     else
-        echo -e "3. TCP 窗口与弱网保活     : ${RED}[FAIL] 参数不匹配（可能被其他 /etc/sysctl.d/*.conf 覆盖）${NC}"
-        echo -e "   • 实际值: rmem=${rmem_mb}MB, 初始=${def_kb}KB, notsent=${lowat_kb}KB, ka=${cur_ka}s, retries2=${cur_retries2}, SYN=${cur_syn}, tcp_mem=[${tcp_mem_norm}]"
-        echo -e "   • 预期值: rmem=$((TCP_MAX_BUF/1048576))MB, 初始=$((TCP_DEF_BUF/1024))KB, notsent=$((TCP_NOTSENT_LOWAT/1024))KB, ka=90s, retries2=10, SYN=3, tcp_mem=[${TCP_MEM_PAGES}]"
+        echo -e "3. TCP 窗口与弱网保活     : ${RED}[FAIL] 参数不匹配（可运行 --check-sysctl 查看最后写入来源）${NC}"
+        echo -e "   • 实际值: rmem=${rmem_mb}MB, 初始=${def_kb}KB, notsent=${lowat_kb}KB, ka=${cur_ka}/${cur_ka_intvl}/${cur_ka_probes}, retries2=${cur_retries2}, SYN=${cur_syn}, tcp_mem=[${tcp_mem_norm}]"
+        echo -e "   • 预期值: rmem=$((TCP_MAX_BUF/1048576))MB, 初始=$((TCP_DEF_BUF/1024))KB, notsent=$((TCP_NOTSENT_LOWAT/1024))KB, ka=${TCP_KA_TIME}/${TCP_KA_INTVL}/${TCP_KA_PROBES}, retries2=10, SYN=3, tcp_mem=[${TCP_MEM_PAGES}]"
     fi
 
     local net_ok=0
@@ -1078,12 +2095,23 @@ PY
         else
             echo -e "   • Xray policy.levels.0   : 检测到 ${xui_db}（缺少 python3，运行 --xui-policy 可自动安装并查看）"
         fi
+        local xui_so_out
+        xui_so_out=$(check_xray_sockopt_stacking "$TCP_KA_TIME" "$TCP_KA_INTVL" "$TCP_KA_PROBES")
+        [[ -n "$xui_so_out" ]] && printf '%s\n' "$xui_so_out"
     fi
 
     if systemctl is-active --quiet chrony 2>/dev/null || systemctl is-active --quiet chronyd 2>/dev/null; then
         echo -e "7. Chrony 毫秒级时间同步  : ${GREEN}[PASS] 运行中 (保障 REALITY/TLS 握手)${NC}"
     else
         echo -e "7. Chrony 毫秒级时间同步  : ${YELLOW}[WARN] Chrony 未运行${NC}"
+    fi
+
+    # 快捷提示残留备份或旧版覆盖文件
+    local stray_cnt legacy_cnt
+    stray_cnt=$(list_stray_sysctl_baks | wc -l | tr -d '[:space:]')
+    legacy_cnt=$(list_legacy_managed_sysctl | wc -l | tr -d '[:space:]')
+    if (( stray_cnt > 0 || legacy_cnt > 0 )); then
+        log_warn "sysctl 目录提示: 残留备份=${stray_cnt}, 旧版套件覆盖文件=${legacy_cnt}，请执行 --check-sysctl 查看详情。"
     fi
 
     echo -e "${BOLD}=======================================================================${NC}"
@@ -1361,17 +2389,19 @@ show_menu() {
         echo -e "  ${GREEN}1.${NC} 一键全套深度调优 ${BOLD}(带宽/RTT/并发/fq封顶自适应 + 严格自检)${NC} ${YELLOW}[推荐]${NC}"
         echo -e "  ${GREEN}2.${NC} 运行系统调优状态一键自检"
         echo -e "  ${GREEN}3.${NC} 一键安装 / 更新 3x-ui 面板"
-        echo -e "  ${GREEN}4.${NC} 安全调优 3x-ui Xray 连接策略 ${BOLD}(Emby防断流 + 自动备份回滚)${NC}"
+        echo -e "  ${GREEN}4.${NC} 安全调优 3x-ui Xray 连接策略 ${BOLD}(Emby/社交 + 自动备份回滚)${NC}"
+        echo -e "  ${GREEN}5.${NC} sysctl 单一真源冲突与生效审计 ${BOLD}(--check-sysctl)${NC}"
         echo -e "  ${RED}0.${NC} 退出脚本"
         echo ""
         echo "--------------------------------------------------------------"
 
         local choice=""
-        prompt_read "请输入操作编号 [0-4]: " choice
+        prompt_read "请输入操作编号 [0-5]: " choice
         echo ""
 
         case "$choice" in
             1)
+                INTERACTIVE_RUN=1
                 optimize_proxy_stability_and_speed
                 verify_optimization
                 prompt_read "按回车键返回主菜单..." _
@@ -1388,36 +2418,166 @@ show_menu() {
                 xui_policy_manager menu
                 prompt_read "按回车键返回主菜单..." _
                 ;;
+            5)
+                check_sysctl_sources "$CLI_KEEPALIVE_PROFILE" || true
+                prompt_read "按回车键返回主菜单..." _
+                ;;
             0)
                 log_info "已退出 vps-init-suite。"
                 exit 0
                 ;;
             *)
-                log_warn "无效输入，请输入 0 到 4 之间的数字！"
+                log_warn "无效输入，请输入 0 到 5 之间的数字！"
                 sleep 1
                 ;;
         esac
     done
 }
 
+print_usage() {
+    cat <<EOF
+用法: init.sh [选项] [带宽Mbps 延迟ms 并发档位(1|2) [fq策略] [keepalive档位]]
+
+常用命令:
+  (无参数)                           打开交互式菜单
+  --auto | -y                        按 500 160 1 smart 执行深度调优并自检
+  --check                            运行 7 项系统调优状态自检
+  --check-sysctl                     审计 sysctl 最终生效值、预期值、最后写入文件及冲突/备份
+  --xui-policy [menu|auto|social|stream|show|restore]
+                                     安全调优 3x-ui Xray policy.levels.0
+
+可选参数:
+  --keepalive <standard|social|fast> 指定 TCP Keepalive 场景档位（别名: --profile, --ka）
+                                       standard: 90/10/3 (常规/Emby 默认)
+                                       social:   30/10/3 (Kakao/TG/LINE 长连接)
+                                       fast:     20/5/3  (超短 NAT 极速保活)
+  --conflict-action <report|comment|archive|ask>
+                                     冲突 sysctl 文件处理方式（默认 report，不静默破坏用户规则）
+  -h | --help                        显示本帮助信息
+EOF
+}
+
 # ==============================================================================
-# 脚本入口 (支持直接传参、--auto、--xui-policy、--check 与交互菜单)
+# 脚本入口 (支持直接传参、--auto、--xui-policy、--check、--check-sysctl 与交互菜单)
 # ==============================================================================
-check_root
-if [[ "${1:-}" == "--auto" ]] || [[ "${1:-}" == "-y" ]]; then
-    optimize_proxy_stability_and_speed 500 160 1 smart
-    verify_optimization
-    exit 0
-elif [[ "${1:-}" == "--xui-policy" ]]; then
-    xui_policy_manager "${2:-menu}"
-    exit 0
-elif [[ "${1:-}" == "--check" ]]; then
-    verify_optimization
-    exit 0
-elif [[ "${1:-}" =~ ^[0-9]+$ ]]; then
-    optimize_proxy_stability_and_speed "$@"
-    verify_optimization
-    exit 0
-else
-    show_menu
+if [[ "${VPS_INIT_SOURCE_ONLY:-0}" != "1" ]]; then
+    MODE=""
+    XUI_ACTION="menu"
+    POSITIONAL=()
+
+    while (( $# > 0 )); do
+        case "$1" in
+            -h|--help)
+                print_usage
+                exit 0
+                ;;
+            --auto|-y)
+                MODE="auto"
+                shift
+                ;;
+            --check)
+                MODE="check"
+                shift
+                ;;
+            --check-sysctl)
+                MODE="check-sysctl"
+                shift
+                ;;
+            --xui-policy)
+                MODE="xui-policy"
+                if (( $# > 1 )) && [[ "${2:-}" != -* ]]; then
+                    XUI_ACTION="$2"
+                    shift 2
+                else
+                    shift
+                fi
+                ;;
+            --keepalive|--profile|--ka)
+                if (( $# < 2 )); then
+                    log_err "$1 需要指定档位: standard | social | fast"
+                    exit 2
+                fi
+                if ! normalize_keepalive_profile "$2"; then
+                    log_err "无效的 keepalive 档位: $2（支持 standard / social / fast）"
+                    exit 2
+                fi
+                CLI_KEEPALIVE_PROFILE="$KEEPALIVE_PROFILE"
+                shift 2
+                ;;
+            --keepalive=*|--profile=*|--ka=*)
+                val="${1#*=}"
+                if ! normalize_keepalive_profile "$val"; then
+                    log_err "无效的 keepalive 档位: ${val}（支持 standard / social / fast）"
+                    exit 2
+                fi
+                CLI_KEEPALIVE_PROFILE="$KEEPALIVE_PROFILE"
+                shift
+                ;;
+            --conflict-action)
+                if (( $# < 2 )); then
+                    log_err "--conflict-action 需要指定: report | comment | archive | ask"
+                    exit 2
+                fi
+                if ! CLI_CONFLICT_ACTION=$(normalize_conflict_action "$2"); then
+                    log_err "无效的冲突处理策略: $2（支持 report / comment / archive / ask）"
+                    exit 2
+                fi
+                shift 2
+                ;;
+            --conflict-action=*)
+                val="${1#*=}"
+                if ! CLI_CONFLICT_ACTION=$(normalize_conflict_action "$val"); then
+                    log_err "无效的冲突处理策略: ${val}（支持 report / comment / archive / ask）"
+                    exit 2
+                fi
+                shift
+                ;;
+            -*)
+                log_err "未知选项: $1"
+                print_usage >&2
+                exit 2
+                ;;
+            *)
+                POSITIONAL+=("$1")
+                shift
+                ;;
+        esac
+    done
+
+    case "$MODE" in
+        check-sysctl)
+            check_sysctl_sources "$CLI_KEEPALIVE_PROFILE"
+            exit $?
+            ;;
+        check)
+            check_root
+            verify_optimization
+            exit 0
+            ;;
+        xui-policy)
+            check_root
+            xui_policy_manager "$XUI_ACTION"
+            exit $?
+            ;;
+        auto)
+            check_root
+            optimize_proxy_stability_and_speed 500 160 1 smart "${CLI_KEEPALIVE_PROFILE:-standard}"
+            verify_optimization
+            exit 0
+            ;;
+        *)
+            check_root
+            if (( ${#POSITIONAL[@]} > 0 )) && [[ "${POSITIONAL[0]}" =~ ^[0-9]+$ ]]; then
+                optimize_proxy_stability_and_speed "${POSITIONAL[@]}"
+                verify_optimization
+                exit 0
+            elif (( ${#POSITIONAL[@]} > 0 )); then
+                log_err "未知参数: ${POSITIONAL[0]}"
+                print_usage >&2
+                exit 2
+            else
+                show_menu
+            fi
+            ;;
+    esac
 fi
