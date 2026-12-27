@@ -21,62 +21,118 @@
 
 ---
 
-## 🐣 小白零基础三步上手（无 `curl` 自动安装）
+## 🐣 小白零基础教程（完整 4 步）
 
-1. **切换 `root` 权限**：SSH 连上 VPS 后先输入 `sudo -i` 回车，看到命令行开头变成 `root@...`（如果本来就是 `root@` 开头可跳过）。
-2. **复制下面整行粘贴回车**（如果精简系统没有 `curl`，会自动安装 `curl` 后启动脚本菜单）：
-   ```bash
-   (command -v curl >/dev/null 2>&1 || (apt-get update -qq && apt-get install -y curl) || dnf install -y curl || yum install -y curl) && bash <(curl -fsSL "https://raw.githubusercontent.com/jaycen-0502/vps-init-suite/main/init.sh?t=$(date +%s)")
-   ```
-   > **提示**：如果本地精简系统连 `apt/dnf` 缓存都异常但自带了 `wget`，也可以直接用：`bash <(wget -qO- "https://raw.githubusercontent.com/jaycen-0502/vps-init-suite/main/init.sh?t=$(date +%s)")`（脚本运行后仍会自动安装 `curl`）。
-3. **按提示完成调优与自检**：
-   * 菜单出来后输入 **`1`** 回车（一键全套深度调优）。
-   * 接下来会依次询问 **带宽、延迟、并发档位、`fq` 封顶**——不知道怎么填**可以直接一路按回车**（默认美西 `500M / 160ms / 极速档 / smart`），或只填写自己机器的带宽和地区延迟（日本/香港填 `40`，美西填 `160`）。
-   * 等待约 20–40 秒，末尾会输出 **7 项状态报告**：全部绿色 **`[PASS]`** 即生效；**如果第 2 项黄字提示需要 `reboot`**（常见于全新开机的系统未切换为 `fq` 队列），输入 `reboot` 回车重启一次 VPS 即可彻底生效。
+> **完全不懂命令也没关系**：本脚本**不会开启任何防火墙**（不会误锁 SSH 或代理端口），所有修改前都会自动备份到 `/var/backups/vps-init-suite/`，放心按步骤复制粘贴即可。
+
+### 第 1 步：用 `root` 登录 VPS
+
+SSH 连上服务器后，如果命令行开头不是 `root@...`，先输入下面命令并回车：
+
+```bash
+sudo -i
+```
+
+### 第 2 步：粘贴一键启动命令（没有 `curl` 会自动安装）
+
+**默认方式（GitHub 直连）：**
+
+```bash
+(command -v curl >/dev/null 2>&1 || (apt-get update -qq && apt-get install -y curl) || dnf install -y curl || yum install -y curl) && bash <(curl -fsSL --retry 3 --retry-all-errors "https://raw.githubusercontent.com/jaycen-0502/vps-init-suite/main/init.sh?t=$(date +%s)")
+```
+
+**备用镜像（如果上面报 `503` 或连不上 GitHub `raw`，改复制这条 `jsDelivr` 稳定源）：**
+
+```bash
+(command -v curl >/dev/null 2>&1 || (apt-get update -qq && apt-get install -y curl) || dnf install -y curl || yum install -y curl) && bash <(curl -fsSL "https://cdn.jsdelivr.net/gh/jaycen-0502/vps-init-suite@v1.20.1/init.sh")
+```
+
+> **精简系统无 `apt/dnf` 缓存但自带 `wget` 时**：可改用 `bash <(wget -qO- "https://cdn.jsdelivr.net/gh/jaycen-0502/vps-init-suite@v1.20.1/init.sh")`。
+
+### 第 3 步：看懂主菜单与 5 个提问（不知道怎么选直接一路回车）
+
+启动后会看到主菜单，每一项的作用如下：
+
+| 菜单编号 | 名称 | 作用（什么时候选它） |
+| :---: | :--- | :--- |
+| **`1`** | 一键全套深度调优 **[推荐]** | **第一次用选 `1`**。自动优化 BBR + `fq` 队列、TCP 缓冲窗口、MSS 防分片、DNS、Swap、`x-ui` 防爆保护与时间同步，并在末尾自动自检。 |
+| **`2`** | 运行系统调优状态一键自检 | **只查不改**。输出 7 项体检报告，确认 BBR/`fq`/窗口/`initcwnd`/DNS/MSS/Swap/Chrony 是否生效。 |
+| **`3`** | 一键安装 / 更新 3x-ui 面板 | 新机器还没装面板时用来安装或更新 `3x-ui`。 |
+| **`4`** | 安全调优 3x-ui Xray 连接策略 | 针对看剧 Emby 或社交长连接安全调整 `policy.levels.0`（修改前用 SQLite 在线备份，异常自动回滚）。 |
+| **`5`** | sysctl 单一真源冲突与生效审计 | **只查不改**。逐键对比“实际生效值 vs 预期值”、显示最后一个写入该键的文件路径、查残留 `.bak` 和 `tcpUserTimeout` 风险。 |
+| **`0`** | 退出脚本 | 退出菜单。 |
+
+输入 **`1`** 回车后，脚本会依次问 **5 个问题**（括号里是小白快速填法）：
+
+1. **机器带宽 Mbps**：填你的 VPS 套餐带宽数字（如 `250`、`500`、`1000`），不确定直接回车（默认 `500`）。
+2. **典型延迟 ms**：填你本地到 VPS 的大概 ping 值——香港/日本/新加坡填 `40`，美西直连填 `160`，美国国际落地机填 `30`，不确定直接回车（默认 `160`）。
+3. **并发使用规模**：自用或几百连接以内选 **`1`**（速度优先，默认）；多人大节点 1000–3000+ 连接选 **`2`**（稳态防爆内存优先）。
+4. **`fq maxrate` 单流防撞墙软封顶**：直接回车用 **`smart`**（中小带宽跨洋线自动按 90% 封顶降低重传，大带宽/近程不限速）；无硬限速墙的落地机也可填 `off`。
+5. **TCP Keepalive 长连接保活档位**：看剧/日常默认回车选 **`standard`**（`90/10/3`）；经常用 **Kakao / Telegram / LINE** 等容易假死的社交长连接选 **`social`**（`30/10/3`）。
+
+*(如果提示发现其他 sysctl 配置文件存在冲突键，默认选 `report` 仅查看最安全；确认要清理旧碎片并由本套件统一接管时，选 `comment` 仅注释冲突键，原文件其他内容都会保留并先备份到 `/var/backups/vps-init-suite/`。)*
+
+### 第 4 步：看懂末尾 7 项体检报告
+
+等待约 20–40 秒后会出现 7 项报告，记住 3 种颜色标签即可：
+
+* **绿色 `[PASS]`**：已完全生效，不用管。
+* **黄色 `[WARN]`**：部分需要你留意——
+  * 第 2 项提示未切为 `fq`：输入 `reboot` 重启一次 VPS 即可生效。
+  * 第 2 项提示 `残留软封顶`：用 `v1.20.1` 重跑一次当前命令即可自动清除。
+  * 第 6 项提示 `Xray sockopt tcpUserTimeout=... 风险`：到 `3x-ui` 面板对应的**出站或入站 → 传输 → Sockopt** 中，把 `TCP User Timeout` **留空或改为 `0`**（不需特殊选项也可直接关闭入站 `Sockopt`），保存并重启 `x-ui`。
+* **红色 `[FAIL]`**：实际值与预期值不一致，运行 **`--check-sysctl`** 就能一眼看出是哪个文件覆盖了参数。
 
 ---
 
-## 🚀 快速开始（老手 / 批量直跑）
+## 🚀 一键执行命令大全（含每条命令作用说明）
 
-### 1. 交互式菜单（自动检测并补装 `curl`）
+> **通用替换说明**：下面所有命令均使用 **`cdn.jsdelivr.net`（锁定 `v1.20.1`）** 以避免 GitHub `raw` 偶发 `503`；若想始终拉取最新 `main`，把 URL 换成 `https://raw.githubusercontent.com/jaycen-0502/vps-init-suite/main/init.sh?t=$(date +%s)` 即可。若系统提示找不到 `curl`，先在命令最前面加上 `(command -v curl >/dev/null 2>&1 || (apt-get update -qq && apt-get install -y curl) || dnf install -y curl || yum install -y curl) && `。
+
+### 1. 一键命令作用速查表
+
+| 你想做什么 | 是否会改系统 | 直接复制的命令 |
+| :--- | :---: | :--- |
+| **打开交互菜单**（小白首选，自动补装 `curl`） | 按选择 | `(command -v curl >/dev/null 2>&1 \|\| (apt-get update -qq && apt-get install -y curl) \|\| dnf install -y curl \|\| yum install -y curl) && bash <(curl -fsSL "https://cdn.jsdelivr.net/gh/jaycen-0502/vps-init-suite@v1.20.1/init.sh")` |
+| **一键默认调优**（等同 `500 160 1 smart standard`，适合美西 500M 懒人直跑） | 会 | `bash <(curl -fsSL "https://cdn.jsdelivr.net/gh/jaycen-0502/vps-init-suite@v1.20.1/init.sh") --auto` |
+| **美西 250M 精品线**（12MB 窗口 + `initcwnd 20` + `225Mbit` 防撞墙封顶） | 会 | `bash <(curl -fsSL "https://cdn.jsdelivr.net/gh/jaycen-0502/vps-init-suite@v1.20.1/init.sh") 250 160 1` |
+| **美西 500M 常规/Emby**（2G+ 为 24MB / 1C1G 封顶 12MB + `450Mbit` 封顶） | 会 | `bash <(curl -fsSL "https://cdn.jsdelivr.net/gh/jaycen-0502/vps-init-suite@v1.20.1/init.sh") 500 160 1 smart` |
+| **美西 500M 社交长连接**（Kakao / TG / LINE 专用，keepalive `30/10/3`） | 会 | `bash <(curl -fsSL "https://cdn.jsdelivr.net/gh/jaycen-0502/vps-init-suite@v1.20.1/init.sh") 500 160 1 smart --keepalive social` |
+| **日本 / 香港 / 新加坡 1G**（`initcwnd 32` + 关闭单流封顶 + 近程秒开） | 会 | `bash <(curl -fsSL "https://cdn.jsdelivr.net/gh/jaycen-0502/vps-init-suite@v1.20.1/init.sh") 1000 45 1` |
+| **美国 1G 跨洋线**（2G+ 为 32MB / 1C1G 为 12MB + 关闭单流封顶） | 会 | `bash <(curl -fsSL "https://cdn.jsdelivr.net/gh/jaycen-0502/vps-init-suite@v1.20.1/init.sh") 1000 160 1` |
+| **大带宽国际落地机（如 5G / 30ms）**（32MB 窗口 + `128KB` 低延迟 + 彻底关闭限速） | 会 | `bash <(curl -fsSL "https://cdn.jsdelivr.net/gh/jaycen-0502/vps-init-suite@v1.20.1/init.sh") 5000 30 1 off` |
+| **多人高并发（1000–3000+ 连接）**（收紧单连接窗口防 OOM，稳态优先） | 会 | `bash <(curl -fsSL "https://cdn.jsdelivr.net/gh/jaycen-0502/vps-init-suite@v1.20.1/init.sh") 500 160 2` |
+| **清理冲突旧 sysctl 后再调优**（自动备份并注释其他文件中的重复键，保留无关配置） | 会 | 在上述任意调优命令末尾加上 `--conflict-action comment` |
+| **仅运行 7 项状态体检**（检查 BBR/`fq`/窗口/`initcwnd`/DNS/MSS/Swap/Chrony） | **只读** | `bash <(curl -fsSL "https://cdn.jsdelivr.net/gh/jaycen-0502/vps-init-suite@v1.20.1/init.sh") --check` |
+| **仅审计 sysctl 冲突与来源**（查“生效值 vs 预期值”、最后写入文件、残留 `.bak` 与 `tcpUserTimeout` 风险） | **只读** | `bash <(curl -fsSL "https://cdn.jsdelivr.net/gh/jaycen-0502/vps-init-suite@v1.20.1/init.sh") --check-sysctl` |
+| **安全调优 `3x-ui` 连接策略**（支持 `menu\|auto\|social\|stream\|show\|restore`） | 会（自动备份） | `bash <(curl -fsSL "https://cdn.jsdelivr.net/gh/jaycen-0502/vps-init-suite@v1.20.1/init.sh") --xui-policy auto` |
+| **单人 4K Emby 串流 `3x-ui` 策略**（放大空闲与缓冲，减少暂停断流） | 会（自动备份） | `bash <(curl -fsSL "https://cdn.jsdelivr.net/gh/jaycen-0502/vps-init-suite@v1.20.1/init.sh") --xui-policy stream` |
+| **查看全部命令行帮助** | **只读** | `bash <(curl -fsSL "https://cdn.jsdelivr.net/gh/jaycen-0502/vps-init-suite@v1.20.1/init.sh") --help` |
+
+### 2. 命令语法与多选项组合示例
 
 ```bash
-(command -v curl >/dev/null 2>&1 || (apt-get update -qq && apt-get install -y curl) || dnf install -y curl || yum install -y curl) && bash <(curl -fsSL "https://raw.githubusercontent.com/jaycen-0502/vps-init-suite/main/init.sh?t=$(date +%s)")
+# 完整语法:
+# init.sh [选项] [带宽Mbps] [延迟ms] [并发档位1|2] [fq策略] [keepalive档位]
+
+# 组合示例：500M 美西中转机 + Kakao/TG 社交长连接 + 自动备份并注释历史冲突 sysctl 键
+bash <(curl -fsSL "https://cdn.jsdelivr.net/gh/jaycen-0502/vps-init-suite@v1.20.1/init.sh") 500 160 1 smart --keepalive social --conflict-action comment
 ```
 
-### 2. 命令行一键直跑（无人值守，若无 `curl` 可在前面拼装上面的自动安装段）
+> **重要提醒**：重跑调优命令时，如果不传 `--keepalive`，默认会回落为 **`standard`（`90/10/3`）**。已经设为 `social`（`30/10/3`）的社交长连接机器，今后重跑时记得带上 `--keepalive social`。
 
-```bash
-# 语法格式: init.sh [选项] [带宽Mbps] [延迟ms] [并发档位1|2] [fq封顶策略] [keepalive档位]
+### 3. 常见问题（FAQ）
 
-# 示例 1: 250M 美西精品线（自动命中 12MB + initcwnd 20 + fq maxrate 225Mbit）
-bash <(curl -fsSL "https://raw.githubusercontent.com/jaycen-0502/vps-init-suite/main/init.sh?t=$(date +%s)") 250 160 1
-
-# 示例 2: 500M 美西机器（2G+自动命中 24MB + 450Mbit；1C1G自动安全封顶 12MB + 450Mbit）
-bash <(curl -fsSL "https://raw.githubusercontent.com/jaycen-0502/vps-init-suite/main/init.sh?t=$(date +%s)") 500 160 1
-
-# 示例 3: 1C1G · 1G 日本/亚太机器（自动命中 12MB + initcwnd 32 + 关闭单流封顶）
-bash <(curl -fsSL "https://raw.githubusercontent.com/jaycen-0502/vps-init-suite/main/init.sh?t=$(date +%s)") 1000 45 1
-
-# 示例 4: 1C1G · 1G 美国机器（自动命中 12MB + initcwnd 20 + 关闭单流封顶）
-bash <(curl -fsSL "https://raw.githubusercontent.com/jaycen-0502/vps-init-suite/main/init.sh?t=$(date +%s)") 1000 160 1
-
-# 示例 5: 一键默认无人值守（无 curl 自动安装，等同 500 160 1 smart）
-(command -v curl >/dev/null 2>&1 || (apt-get update -qq && apt-get install -y curl) || dnf install -y curl || yum install -y curl) && bash <(curl -fsSL "https://raw.githubusercontent.com/jaycen-0502/vps-init-suite/main/init.sh?t=$(date +%s)") --auto
-
-# 示例 6: 交互/子命令自适应调优 3x-ui Xray 连接策略 ([menu|auto|social|stream|show|restore])
-bash <(curl -fsSL "https://raw.githubusercontent.com/jaycen-0502/vps-init-suite/main/init.sh?t=$(date +%s)") --xui-policy
-bash <(curl -fsSL "https://raw.githubusercontent.com/jaycen-0502/vps-init-suite/main/init.sh?t=$(date +%s)") --xui-policy stream   # 单人 4K Emby 串流档
-
-# 示例 7: 仅运行 7 项系统调优状态严格自检（含硬件档位、GOMEMLIMIT、policy.levels.0 与高并发 GC 预警）
-bash <(curl -fsSL "https://raw.githubusercontent.com/jaycen-0502/vps-init-suite/main/init.sh?t=$(date +%s)") --check
-
-# 示例 8: Kakao / TG / LINE 社交长连接档 (keepalive 30/10/3) + 冲突安全注释
-bash <(curl -fsSL "https://raw.githubusercontent.com/jaycen-0502/vps-init-suite/main/init.sh?t=$(date +%s)") 500 160 1 smart --keepalive social --conflict-action comment
-
-# 示例 9: sysctl 单一真源审计（输出 最终生效值 vs 预期值、最后写入文件、冲突/备份与 tcpUserTimeout 风险）
-bash <(curl -fsSL "https://raw.githubusercontent.com/jaycen-0502/vps-init-suite/main/init.sh?t=$(date +%s)") --check-sysctl
-```
+* **Q1：运行脚本会开启防火墙把我 SSH 锁住吗？**  
+  不会。本套件为**纯净无防火墙模式**，只优化内核传输栈、DNS、`tc` 队列与 MSS 包长，不拦截任何端口。
+* **Q2：下载脚本提示 `curl: (22) The requested URL returned error: 503` 怎么办？**  
+  这是 GitHub `raw.githubusercontent.com` 边缘节点临时限流，直接改用上面表格中的 **`cdn.jsdelivr.net` `@v1.20.1` 链接**，或给 `curl` 加上 `--retry 5 --retry-all-errors --retry-delay 2`。
+* **Q3：之前装过旧脚本，`/etc/sysctl.d/` 里乱七八糟会打架吗？**  
+  先跑 `--check-sysctl` 只读查看冲突来源；确认无须保留旧规则后，在调优命令末尾加 `--conflict-action comment`（仅注释冲突键，保留其他自定义项）或 `--conflict-action archive`（迁出冲突 `.conf`），所有备份都会隔离存放到 `/var/backups/vps-init-suite/`。
+* **Q4：自检里一直报 `Xray sockopt.tcpUserTimeout` 警告怎么办？**  
+  这只是**只读提醒**（不会自动改动你的 `3x-ui` 节点配置）。如果在 `3x-ui` 中某条常用出站或入站设置了较小的 `tcpUserTimeout`（如 `3000`–`20000` ms），抖动时会提前掐断连接；将其删除或设为 `0`，保存并重启 `x-ui` 后重跑 `--check-sysctl` 即可消失。
+* **Q5：5G 落地机之前误跑过 `500` 档，怎么确认限速已经彻底取消？**  
+  `v1.20.1` 已支持在 `off` 模式下自动 `del + replace` 清除残留 `maxrate`；重跑 `5000 30 1 off` 后，看自检第 2 项显示 **`fq/无单流限速`** 即代表已完全解除。
 
 > **提示**：向后兼容 3 参数调用；不传第 4 参数时默认启用 `smart` 策略。如果自检第 2 项提示主网卡当前非 `fq` 队列（常见于全新开机的系统），请执行一次 `reboot` 让 `fq` 队列和 BBR pacing 彻底生效。
 
